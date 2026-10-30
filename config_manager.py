@@ -74,8 +74,8 @@ class ConfigManager:
         """Create default configuration if file doesn't exist"""
         self.config = {
             "benchmark_settings": {
-                "primary_benchmark": "^NSEI",
-                "benchmark_name": "NIFTY 50",
+                "primary_benchmark": "^CRSLDX",
+                "benchmark_name": "NIFTY 500",
                 "rs_calculation_period": 252,
                 "rs_smoothing_period": 14
             },
@@ -90,11 +90,11 @@ class ConfigManager:
         """Get benchmark configuration"""
         bench_settings = self.config.get("benchmark_settings", {})
         # Use rs_benchmark_index if specified, otherwise fallback to primary_benchmark
-        rs_benchmark = bench_settings.get("rs_benchmark_index", bench_settings.get("primary_benchmark", "^NSEI"))
-        rs_benchmark_name = bench_settings.get("rs_benchmark_name", bench_settings.get("benchmark_name", "NIFTY 50"))
+        rs_benchmark = bench_settings.get("rs_benchmark_index", bench_settings.get("primary_benchmark", "^CRSLDX"))
+        rs_benchmark_name = bench_settings.get("rs_benchmark_name", bench_settings.get("benchmark_name", "NIFTY 500"))
         return BenchmarkConfig(
-            primary_benchmark=bench_settings.get("primary_benchmark", "^NSEI"),
-            benchmark_name=bench_settings.get("benchmark_name", "NIFTY 50"),
+            primary_benchmark=bench_settings.get("primary_benchmark", "^CRSLDX"),
+            benchmark_name=bench_settings.get("benchmark_name", "NIFTY 500"),
             rs_benchmark_index=rs_benchmark,
             rs_benchmark_name=rs_benchmark_name,
             alternative_benchmarks=bench_settings.get("alternative_benchmarks", {}),
@@ -198,7 +198,7 @@ class ConfigManager:
                 return alt_benchmarks[benchmark_name]
         
         # Return primary benchmark
-        return self.get_setting("benchmark_settings.primary_benchmark", "^NSEI")
+        return self.get_setting("benchmark_settings.primary_benchmark", "^CRSLDX")
     
     def print_current_config(self) -> None:
         """Print current configuration in a readable format"""

@@ -7,11 +7,12 @@
     "auto_update_data": true
   },
   "benchmark_settings": {
-    "primary_benchmark": "^NSEI",
-    "benchmark_name": "NIFTY 50",
-    "rs_benchmark_index": "^NSEI",
-    "rs_benchmark_name": "NIFTY 50",
+    "primary_benchmark": "^CRSLDX",
+    "benchmark_name": "NIFTY 500",
+    "rs_benchmark_index": "^CRSLDX",
+    "rs_benchmark_name": "NIFTY 500",
     "alternative_benchmarks": {
+      "nifty_50": "^NSEI",
       "nifty_500": "^CRSLDX",
       "nifty_100": "^CNX100",
       "sensex": "^BSESN",
@@ -179,6 +180,11 @@
     "underweight_pct": 4.0,
     "trim_fraction": 0.3,
     "max_position_pct": 12.0
+  },
+  "rrg_settings": {
+    "window_weeks": 14,
+    "tail_weeks": [3, 6],
+    "weekly_anchor": "W-FRI"
   },
   "logging": {
     "level": "INFO",

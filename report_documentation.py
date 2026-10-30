@@ -436,7 +436,7 @@ class ReportDocumentationGenerator:
                     5. Price > SMA50<br>
                     6. Price ≥25% above 52-week Low<br>
                     7. Price within 25% of 52-week High<br>
-                    8. RS > 0 (outperforming NIFTY 50)
+                    8. RS > 0 (outperforming NIFTY 500)
                 </div>
                 <p>TT Score 7+/8 = strongest setups. TT Score 6+/8 = strong Stage 2. Score drives Momentum category in Composite Scorer.</p>
             </div>
@@ -575,6 +575,24 @@ class ReportDocumentationGenerator:
             <p>Classic flow is Leading → Weakening → Lagging → Improving → Leading. Watch holdings drifting between quadrants to spot rotation before it shows up in price alone. Backed by the <code>RS_Quadrant</code> column in the comprehensive dataset.</p>
         </div>
         
+        <div class="report-card" style="border-left-color:#00bcd4">
+            <div class="report-title">🔄 Relative Rotation Graph (Weekly RRG vs NIFTY 500)</div>
+            <div class="report-purpose">True JdK-style RRG of every holding vs NIFTY 500 (^CRSLDX) on weekly closes, with selectable 3-week / 6-week tails</div>
+            <h4>🧮 Calculation</h4>
+            <div class="benefits-list">
+                <ul>
+                    <li><strong>RS line:</strong> 100 × Stock / NIFTY 500 (weekly Friday closes, date-aligned)</li>
+                    <li><strong>RS-Ratio (x):</strong> 100 + z-score(RS, 14W) — z = (x − SMA) / population StdDev</li>
+                    <li><strong>RS-Momentum (y):</strong> 100 + z-score(1-week ROC of RS-Ratio, 14W)</li>
+                    <li><strong>Quadrants:</strong> Leading (≥100, ≥100), Weakening (≥100, &lt;100), Lagging (&lt;100, &lt;100), Improving (&lt;100, ≥100)</li>
+                </ul>
+            </div>
+            <h4>📊 Enrichment</h4>
+            <p>Heading (direction of last weekly move, NE = best), tail velocity, distance from centre, weeks in quadrant, quadrant 3W/6W ago, rotation alerts (transitions), 4/13/26-week relative performance, NIFTY 500 regime (vs rising/falling 30-week SMA), allocation-weighted portfolio centroid, plus Stage / Signal / Score / Allocation and a suggested action.</p>
+            <h4>🎯 How to Use</h4>
+            <p>Favour Improving → Leading names heading NE in Stage 2; trim Leading → Weakening names heading SW; avoid Lagging unless hooking NE. Chart controls: quadrant chips (click one to isolate, more to add) filter both chart and table; Heads only / 3W / 6W dotted tails; Labels Auto/On/Off; symbol search (comma-separated); hover a stock to focus it. Settings in <code>config.json → rrg_settings</code> (window_weeks, tail_weeks, weekly_anchor).</p>
+        </div>
+
         <div class="report-card" style="border-left-color:#FF5722">
             <div class="report-title">📊 Performance Bar Chart Report</div>
             <div class="report-purpose">Visual comparison of stock returns across 5 time periods with gainers/losers breakdown</div>
@@ -710,7 +728,7 @@ class ReportDocumentationGenerator:
                     </tr>
                     <tr>
                         <td><strong>RS</strong></td>
-                        <td>Relative Strength vs benchmark (NIFTY 50)</td>
+                        <td>Relative Strength vs benchmark (NIFTY 500)</td>
                         <td>7.23 (green if >0, red if <0)</td>
                         <td>>0 outperforming by N percentage points, <0 underperforming. Typical range: -20 to +30</td>
                     </tr>
@@ -933,7 +951,7 @@ class ReportDocumentationGenerator:
             <div class="logic-section">
                 <strong>RS Calculation (Period-Based with Sliding Sub-Window Smoothing):</strong>
                 <div class="formula">
-                    Step 1: Fetch stock and benchmark (NIFTY 50) prices for rs_calculation_period (default 90 days)
+                    Step 1: Fetch stock and benchmark (NIFTY 500) prices for rs_calculation_period (default 90 days)
                     Step 2: stock_return = (stock_end / stock_start - 1) × 100
                              bench_return = (bench_end / bench_start - 1) × 100
                     Step 3: RS = stock_return - bench_return (percentage points)
@@ -943,7 +961,7 @@ class ReportDocumentationGenerator:
                         RS_i = stock_return[window_i] - bench_return[window_i]
                     Smoothed_RS = Mean(RS_1, RS_2, ..., RS_N)
                 </div>
-                <p>Benchmark: NIFTY 50 (^NSEI) by default. RS is in percentage-point scale (typical range: -20 to +30).</p>
+                <p>Benchmark: NIFTY 500 (^CRSLDX) by default. RS is in percentage-point scale (typical range: -20 to +30).</p>
                 <p><strong>Key:</strong> RS > 0 means stock outperformed benchmark over the period; RS = 7.0 means stock beat NIFTY by 7 percentage points.</p>
             </div>
         </div>
@@ -1122,7 +1140,7 @@ class ReportDocumentationGenerator:
             
             <div class="report-card">
                 <div class="report-title">Beta (β) - Market Sensitivity</div>
-                <p><strong>What it is:</strong> Beta measures how much a stock moves compared to the overall market (NIFTY 50 index).</p>
+                <p><strong>What it is:</strong> Beta measures how much a stock moves compared to the overall market (NIFTY 500 index).</p>
                 
                 <h4>📊 What it means:</h4>
                 <ul>

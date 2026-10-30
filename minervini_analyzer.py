@@ -104,7 +104,7 @@ class MinerviniAnalyzer:
                 'name': 'RS > 0 (outperforming benchmark)',
                 'passed': rs > 0,
                 'value': f'RS={rs:.2f}',
-                'description': 'Relative strength positive vs NIFTY 50'
+                'description': 'Relative strength positive vs NIFTY 500'
             }
         ]
 
@@ -455,7 +455,7 @@ class MinerviniAnalyzer:
                 <tr><td>5</td><td>Price > SMA50</td><td>Above short-term trend</td><td>Immediate momentum positive</td></tr>
                 <tr><td>6</td><td>Price ≥25% above 52w Low</td><td>Distance from bottom</td><td>Not languishing near lows</td></tr>
                 <tr><td>7</td><td>Price within 25% of 52w High</td><td>Near highs territory</td><td>Strength, not deep correction</td></tr>
-                <tr><td>8</td><td>RS > 0</td><td>Outperforming NIFTY 50</td><td>Relative strength vs market</td></tr>
+                <tr><td>8</td><td>RS > 0</td><td>Outperforming NIFTY 500</td><td>Relative strength vs market</td></tr>
             </tbody>
         </table>
     </div>

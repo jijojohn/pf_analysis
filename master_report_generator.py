@@ -47,7 +47,7 @@ class MasterReportGenerator:
                 continue
             
             # New analytics reports
-            if any(tag in filename for tag in ("portfolio_health", "alert_conditions", "performance_trend", "minervini_stage_analysis", "performance_bar_chart", "signal_backtest", "sector_rotation", "rebalance_suggestions", "momentum_rotation")):
+            if any(tag in filename for tag in ("portfolio_health", "alert_conditions", "performance_trend", "minervini_stage_analysis", "performance_bar_chart", "signal_backtest", "sector_rotation", "rebalance_suggestions", "momentum_rotation", "rrg_analysis")):
                 report_files["analytics_reports"].append(filename)
             elif "filtered_report" in filename:
                 report_files["filtered_reports"].append(filename)
@@ -362,6 +362,10 @@ class MasterReportGenerator:
                     icon = "🧭"
                     name = "Momentum Rotation Map"
                     desc = " — RRG-style quadrants: leading, weakening, improving, lagging"
+                elif "rrg_analysis" in report:
+                    icon = "🔄"
+                    name = "Relative Rotation Graph"
+                    desc = " — Weekly JdK RS-Ratio/RS-Momentum vs NIFTY 500 with 3/6-week tails"
                 else:
                     icon = "📊"
                     name = report.replace(f"_{self.today}", "").replace(".html", "").replace("_", " ").title()

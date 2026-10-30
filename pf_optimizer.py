@@ -75,7 +75,7 @@ class PortfolioOptimizer:
         from data_fetcher import get_stock_data_smart
         
         # Get benchmark data
-        benchmark_symbol = self.config.get_setting("benchmark_settings.primary_benchmark", "^NSEI")
+        benchmark_symbol = self.config.get_setting("benchmark_settings.primary_benchmark", "^CRSLDX")
         try:
             benchmark_data = get_stock_data_smart(benchmark_symbol, force_update=False)
             if benchmark_data.empty:

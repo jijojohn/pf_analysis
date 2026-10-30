@@ -41,6 +41,7 @@ run.sh -> venv activation -> verify_data_freshness.py -> update_portfolio_data.p
      - sector_analyzer.py -> sector_rotation_YYYYMMDD.html
      - rebalance_advisor.py -> rebalance_suggestions_YYYYMMDD.html
      - momentum_rotation.py -> momentum_rotation_YYYYMMDD.html
+     - rrg_analyzer.py -> rrg_analysis_YYYYMMDD.html
      - performance_tracker.py -> performance_trend_YYYYMMDD.html
      - report_documentation.py -> reports_documentation_YYYYMMDD.html
   STEP 9: master index (master_report_generator.py -> reports/index.html)
@@ -65,6 +66,7 @@ run.sh -> venv activation -> verify_data_freshness.py -> update_portfolio_data.p
 | `sector_analyzer.py`         | Groups holdings by `config.json` sector_map; sector leaderboard + stage distribution (Unclassified fallback)                                                    |
 | `rebalance_advisor.py`       | Concrete EXIT/TRIM/ADD/HOLD deltas with target allocations; redistributes freed capital to ADD candidates by score                                              |
 | `momentum_rotation.py`       | RRG-style quadrants (Leading/Weakening/Improving/Lagging) from RS + RS_Trend                                                                                    |
+| `rrg_analyzer.py`            | Weekly JdK RRG vs NIFTY 500: RS-Ratio=100+z(RS,14W), RS-Mom=100+z(ROC1(RS-Ratio),14W); 3/6W tails; heading, velocity, transitions, regime |
 | `data_utils.py`              | Centralized data cleaning helpers: `clean_close_nan()`, `safe_float()`                                                                                          |
 | `performance_tracker.py`     | Persists metrics per run to `performance_history.json`; trend charts                                                                                            |
 | `master_report_generator.py` | Generates `reports/index.html` -- central dashboard with filter count badges                                                                                    |
@@ -86,7 +88,7 @@ run.sh -> venv activation -> verify_data_freshness.py -> update_portfolio_data.p
 - **Note:** WEMA21/WEMA30 are proper EMA (`ewm(span=period, adjust=False)`) on daily close. DSMA50/DSMA200 are displaced (shifted) SMAs kept as reference columns only. Filters and scoring use current SMA50/SMA200 (not displaced).
 - **Minervini:** Stage (1-4), Stage_Name, TT_Score (0-8), Stage_Action, SMA200_Slope
 - **52-week:** 52wH, 52wL, 52wHCh%, 52wLCh%
-- **Momentum:** RSI (14-period Wilder's RMA, reference only -- NOT used in scoring or signals), RS (vs NIFTY 50 benchmark), RS_Prev (RS ~21 trading days ago), RS_Trend (Rising/Falling/Flat vs 1 month ago), RS_Quadrant (RRG-style: Leading/Weakening/Improving/Lagging)
+- **Momentum:** RSI (14-period Wilder's RMA, reference only -- NOT used in scoring or signals), RS (vs NIFTY 500 benchmark), RS_Prev (RS ~21 trading days ago), RS_Trend (Rising/Falling/Flat vs 1 month ago), RS_Quadrant (RRG-style: Leading/Weakening/Improving/Lagging)
 - **Risk:** Sharpe Ratio, Sortino Ratio, Standard Deviation
 - **Volume:** OBV, A/D Line, Relative_Volume, Week/Month avg, Volume_Threshold_2x, Week_Threshold_Ratio
 - **Extension:** DMA200_Extension_Pct
@@ -233,7 +235,7 @@ NaN close rows (from incomplete market-open fetches) are dropped at every layer:
 
 - Period-based: `stock_period_return - benchmark_period_return` (percentage-point scale, typical range -20 to +30)
 - Smoothing: sliding sub-windows (not daily-return EMA)
-- Config keys: `rs_calculation_period: 90`, `rs_smoothing_period: 14`, `rs_benchmark_index: "^NSEI"`
+- Config keys: `rs_calculation_period: 90`, `rs_smoothing_period: 14`, `rs_benchmark_index: "^CRSLDX"` (NIFTY 500 — all benchmarks use NIFTY 500)
 - Scorer thresholds: 5.0/7.0/10.0 | Signal thresholds: 3.0/5.0 | Filter thresholds: very_strong 10.0, strong 3.0, weak -3.0, very_weak -10.0
 
 ### Memory optimization
@@ -241,6 +243,13 @@ NaN close rows (from incomplete market-open fetches) are dropped at every layer:
 - `analysis_results` passed by reference (no `.copy()`); `gc.collect()` between pipeline steps
 - `interactive_filter.py`: non-mutating operations (`.rename()`, `.assign()`)
 - `pf_drag_analyzer.py` / `pf_optimizer.py`: `comprehensive_dataset` read-only; parallel workers capped to max 2
+
+### Relative Rotation Graph (RRG)
+
+- All benchmarks use NIFTY 500 (`^CRSLDX`) via `benchmark_settings`; fetched with `get_stock_data_smart()` (same cache/fetch path as stocks)
+- `rrg_analyzer.py`: weekly (`W-FRI`) closes, stock/benchmark inner-joined on date; `RS = 100*S/B`; z-score uses population std (`ddof=0`)
+- Config: `rrg_settings.window_weeks` (14), `tail_weeks` ([3, 6]), `weekly_anchor`
+- Report: Plotly RRG (dotted tails, fading tail points, no legend), sticky control bar: quadrant chips (isolate/multi-select), Heads only / 3W / 6W tail, Labels Auto/On/Off (auto when <=35 shown), symbol search; chips+search also filter the metrics table (`#rrg-table`); hover focuses one stock; axes auto-rescale to visible set. Plus rotation alerts, regime card, portfolio centroid
 
 ## Output formatting
 

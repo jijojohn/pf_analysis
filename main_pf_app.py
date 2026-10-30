@@ -651,6 +651,16 @@ class PortfolioApp:
                     if rotation_path:
                         print(f"✅ Momentum rotation: {rotation_path}")
 
+                    # Relative Rotation Graph (weekly RS-Ratio / RS-Momentum vs benchmark)
+                    try:
+                        from rrg_analyzer import RRGAnalyzer
+                        rrg_path = RRGAnalyzer(self.historical_data, benchmark_series,
+                                               self.comprehensive_dataset).generate_report()
+                        if rrg_path:
+                            print(f"✅ RRG analysis: {rrg_path}")
+                    except Exception as re_err:
+                        print(f"⚠️  RRG analysis skipped: {re_err}")
+
                     # Performance Trend Tracker
                     from performance_tracker import PerformanceTracker
                     tracker = PerformanceTracker(self.comprehensive_dataset)

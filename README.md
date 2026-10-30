@@ -44,6 +44,7 @@ A comprehensive stock portfolio analysis system with 55+ filters, Mark Minervini
 | **Buy/Sell Signals**                   | Strong Buy / Buy / Hold / Sell / Strong Sell with confidence levels                       |
 | **Portfolio Optimization**             | Correlation, beta, stress-test, efficient frontier                                        |
 | **Health Dashboard**                   | Traffic-light per stock, HHI concentration, momentum health                               |
+| **Relative Rotation Graph (RRG)**      | Weekly JdK RS-Ratio/RS-Momentum vs NIFTY 500, 3/6W dotted tails, quadrant/search filters |
 | **Alert Engine**                       | Critical / Warning / Info — stage changes, MA crossovers, volume spikes                   |
 | **Dark Theme**                         | Unified design via `report_style.py`, Plotly dark charts, responsive/mobile-friendly      |
 | **Sortable Tables**                    | Frozen headers, context-relevant columns per report                                       |
@@ -117,7 +118,7 @@ run.sh → venv activation → verify_data_freshness.py → update_portfolio_dat
 | **Moving Averages** | WEMA21, WEMA30, DSMA50, DSMA200, SMA50, SMA150, SMA200              |
 | **Minervini**       | Stage (1–4), Stage_Name, TT_Score (0–8), Stage_Action, SMA200_Slope |
 | **52-Week**         | 52wH, 52wL, 52wHCh%, 52wLCh%                                        |
-| **Momentum**        | RSI (14-period, reference only), RS (vs NIFTY 50 benchmark)         |
+| **Momentum**        | RSI (14-period, reference only), RS (vs NIFTY 500 benchmark)         |
 | **Risk**            | Sharpe Ratio, Sortino Ratio, Standard Deviation                     |
 | **Volume**          | OBV, A/D Line, Relative_Volume, Week/Month avg, Volume_Threshold_2x |
 | **Extension**       | DMA200_Extension_Pct                                                |
@@ -136,7 +137,7 @@ SMA20, EMA12, EMA26, EMA50, MACD, Bollinger Bands, Stochastic, ATR, Williams %R
 
 Five 20-point categories:
 
-- **Relative Strength (RS):** Outperformance vs NIFTY 50
+- **Relative Strength (RS):** Outperformance vs NIFTY 500
 - **Trend:** MA alignment and slope
 - **Momentum:** Minervini stage-based (RSI is reference only, NOT scored)
 - **Risk:** Sharpe/Sortino/volatility
@@ -167,6 +168,8 @@ All thresholds live in `config.json`:
 - `scoring_settings` — 5 × 20 category weights
 - `signal_settings` — signal generation thresholds
 - `alert_settings` — alert severity thresholds
+- `rrg_settings` — RRG window (weeks), tail lengths `[3, 6]`, weekly anchor (`W-FRI`)
+- All benchmarks default to **NIFTY 500 (`^CRSLDX`)**
 
 ---
 
