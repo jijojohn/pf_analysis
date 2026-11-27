@@ -12,10 +12,22 @@ import numpy as np
 from datetime import datetime, date
 from typing import Dict, List, Optional
 from config_manager import get_config
-from report_style import get_base_css, get_sortable_table_js, get_nav_bar, get_how_it_works
+from report_style import (
+    get_base_css, get_sortable_table_js, get_nav_bar, get_how_it_works,
+    render_tabs, render_table, render_kpis,
+)
 
 
 HISTORY_FILE = "performance_history.json"
+# Metrics added after the history file existed; older entries lack them
+_NEW_KEYS = ('stage1_count', 'stage2_count', 'stage3_count', 'stage4_count',
+             'stage4_capital_pct', 'at_risk_capital_pct', 'avg_tt_score')
+PLOTLY_CDN = "https://cdn.plot.ly/plotly-3.1.0.min.js"
+
+
+def _json_default(o):
+    """Serialise numpy scalars (int64/float64) that pandas aggregations return."""
+    return o.item() if hasattr(o, 'item') else str(o)
 
 
 class PerformanceTracker:
@@ -57,6 +69,19 @@ class PerformanceTracker:
         print(f"✅ Performance trend report saved: {filepath}")
         return filepath
 
+    # Run-to-run deltas surfaced in the report: (key, label, unit, higher_is_better)
+    DELTA_METRICS = [
+        ('portfolio_return_pct', 'Portfolio Return', '%', True),
+        ('total_pnl', 'Total P&L', '₹', True),
+        ('avg_composite_score', 'Avg Composite Score', '', True),
+        ('stage2_count', 'Stage 2 (Advancing)', '', True),
+        ('stage4_count', 'Stage 4 (Declining)', '', False),
+        ('stage4_capital_pct', 'Capital in Stage 4', '%', False),
+        ('at_risk_capital_pct', 'Capital at Risk (S3+S4)', '%', False),
+        ('sell_count', 'Sell Signals', '', False),
+        ('buy_count', 'Buy Signals', '', True),
+    ]
+
     def get_trend_summary(self) -> Dict:
         """Get a brief comparison: current vs last run vs 5-run average."""
         if not self.history:
@@ -66,15 +91,17 @@ class PerformanceTracker:
         last5 = self.history[-5:] if len(self.history) >= 5 else self.history
 
         def delta(key):
-            c = current.get(key, 0)
-            p = previous.get(key, 0)
+            c = current.get(key)
+            p = previous.get(key)
+            if c is None or p is None:
+                return None if key in _NEW_KEYS else 0
             return round(c - p, 2)
 
         def avg5(key):
             vals = [e.get(key, 0) for e in last5]
             return round(sum(vals) / max(len(vals), 1), 2)
 
-        return {
+        summary = {
             'current_date': current.get('date', ''),
             'previous_date': previous.get('date', ''),
             'total_runs': len(self.history),
@@ -92,6 +119,11 @@ class PerformanceTracker:
             'avg5_return': avg5('portfolio_return_pct'),
             'avg5_health': avg5('avg_composite_score'),
         }
+        # Stage / risk deltas (None when the previous run predates these metrics)
+        for key in _NEW_KEYS:
+            summary[f'{key}_current'] = current.get(key)
+            summary[f'{key}_delta'] = delta(key)
+        return summary
 
     # ------------------------------------------------------------------
     # Metrics computation
@@ -116,6 +148,24 @@ class PerformanceTracker:
         if 'Signal' in df.columns:
             sig_dist = df['Signal'].value_counts().to_dict()
 
+        # Stage mix & capital at risk (by market value; falls back to allocation %)
+        stage_metrics = {}
+        if 'Stage' in df.columns:
+            stages = pd.to_numeric(df['Stage'], errors='coerce')
+            if 'DP_Bal' in df.columns and 'CMP' in df.columns:
+                weight = (pd.to_numeric(df['DP_Bal'], errors='coerce') * pd.to_numeric(df['CMP'], errors='coerce')).fillna(0)
+            elif 'Percentage_Allocation' in df.columns:
+                weight = pd.to_numeric(df['Percentage_Allocation'], errors='coerce').fillna(0)
+            else:
+                weight = pd.Series(1.0, index=df.index)
+            wsum = float(weight.sum()) or 1.0
+            for st in (1, 2, 3, 4):
+                stage_metrics[f'stage{st}_count'] = int((stages == st).sum())
+            stage_metrics['stage4_capital_pct'] = round(float(weight[stages == 4].sum()) / wsum * 100, 2)
+            stage_metrics['at_risk_capital_pct'] = round(float(weight[stages.isin([3, 4])].sum()) / wsum * 100, 2)
+        if 'TT_Score' in df.columns:
+            stage_metrics['avg_tt_score'] = round(float(pd.to_numeric(df['TT_Score'], errors='coerce').mean()), 2)
+
         return {
             'date': today_str,
             'stock_count': len(df),
@@ -127,6 +177,7 @@ class PerformanceTracker:
             'buy_count': sig_dist.get('Strong Buy', 0) + sig_dist.get('Buy', 0),
             'sell_count': sig_dist.get('Strong Sell', 0) + sig_dist.get('Sell', 0),
             'hold_count': sig_dist.get('Hold', 0),
+            **stage_metrics,
         }
 
     # ------------------------------------------------------------------
@@ -143,7 +194,7 @@ class PerformanceTracker:
 
     def _save_history(self):
         with open(HISTORY_FILE, 'w') as f:
-            json.dump(self.history, f, indent=2)
+            json.dump(self.history, f, indent=2, default=_json_default)
 
     # ------------------------------------------------------------------
     # HTML builder
@@ -151,162 +202,156 @@ class PerformanceTracker:
     def _build_html(self) -> str:
         ts = datetime.now().strftime('%Y-%m-%d %H:%M')
         hist = self.history
-
-        # Prepare data for charts
-        dates = [e['date'] for e in hist]
-        pnl_vals = [e.get('total_pnl', 0) for e in hist]
-        ret_vals = [e.get('portfolio_return_pct', 0) for e in hist]
-        score_vals = [e.get('avg_composite_score', 50) for e in hist]
-        rsi_vals = [e.get('avg_rsi', 50) for e in hist]
-        sharpe_vals = [e.get('avg_sharpe', 0) for e in hist]
-
-        # Trend summary
         summary = self.get_trend_summary()
 
-        def arrow(val):
-            if val > 0:
-                return f'<span style="color:#4CAF50">▲ +{val}</span>'
-            elif val < 0:
-                return f'<span style="color:#f44336">▼ {val}</span>'
-            return f'<span style="color:#8b949e">— {val}</span>'
+        def series(key, default=None):
+            return [e.get(key, default) for e in hist]
 
-        # History table
-        table_rows = ""
-        for e in reversed(hist[-30:]):  # show last 30 entries
-            table_rows += f"""
-            <tr>
-                <td>{e['date']}</td>
-                <td>{e.get('stock_count', 0)}</td>
-                <td style="color:{'#4CAF50' if e.get('total_pnl', 0) >= 0 else '#f44336'}">₹{e.get('total_pnl', 0):,.0f}</td>
-                <td style="color:{'#4CAF50' if e.get('portfolio_return_pct', 0) >= 0 else '#f44336'}">{e.get('portfolio_return_pct', 0):.2f}%</td>
-                <td>{e.get('avg_composite_score', 0):.1f}</td>
-                <td>{e.get('avg_rsi', 0):.0f}</td>
-                <td>{e.get('avg_sharpe', 0):.2f}</td>
-                <td style="color:#4CAF50">{e.get('buy_count', 0)}</td>
-                <td style="color:#f44336">{e.get('sell_count', 0)}</td>
-                <td style="color:#FF9800">{e.get('hold_count', 0)}</td>
-            </tr>"""
+        data = {
+            'dates': series('date', ''),
+            'pnl': series('total_pnl', 0), 'ret': series('portfolio_return_pct', 0),
+            'score': series('avg_composite_score'), 'tt': series('avg_tt_score'),
+            'rsi': series('avg_rsi'), 'sharpe': series('avg_sharpe'),
+            's1': series('stage1_count'), 's2': series('stage2_count'),
+            's3': series('stage3_count'), 's4': series('stage4_count'),
+            's4cap': series('stage4_capital_pct'), 'riskcap': series('at_risk_capital_pct'),
+            'buy': series('buy_count', 0), 'hold': series('hold_count', 0), 'sell': series('sell_count', 0),
+        }
 
-        nav = get_nav_bar('Performance Trend')
-        how_it_works = get_how_it_works('How This Report Works', [
-            ('Tracking', 'After each analysis run, key portfolio metrics are saved to performance_history.json'),
-            ('Trend Charts', 'P&L trajectory, composite score evolution, RSI & Sharpe trends visualised over time via Plotly'),
-            ('Delta Indicators', '▲/▼ compare current run to previous run; 5-run average smooths short-term noise'),
-            ('Run History', 'Last 30 entries with full metrics — click column headers to sort'),
+        def fmt(val, unit):
+            if val is None:
+                return 'n/a'
+            if unit == '₹':
+                return f'₹{val:,.0f}'
+            return f'{val:,.2f}{unit}' if isinstance(val, float) else f'{val}{unit}'
+
+        def delta_sub(d, unit, good_up):
+            if d is None:
+                return 'first run with this metric'
+            if d == 0:
+                return '— unchanged vs last run'
+            good = (d > 0) == good_up
+            col = '#3fb950' if good else '#f85149'
+            arrow = '▲' if d > 0 else '▼'
+            val = f'₹{abs(d):,.0f}' if unit == '₹' else f'{abs(d):,.2f}{unit}'.replace('.00', '')
+            return f"<span style='color:{col}'>{arrow} {val}</span> vs last run"
+
+        key_map = {'portfolio_return_pct': 'return', 'total_pnl': 'pnl', 'avg_composite_score': 'health'}
+        kpis = []
+        for key, label, unit, good_up in self.DELTA_METRICS:
+            short = key_map.get(key)
+            if short:
+                cur, d = summary.get(f'{short}_current'), summary.get(f'{short}_delta')
+            elif key in _NEW_KEYS:
+                cur, d = summary.get(f'{key}_current'), summary.get(f'{key}_delta')
+            else:
+                cur = summary.get(key)
+                prev = hist[-2].get(key) if len(hist) >= 2 else cur
+                d = (cur - prev) if (cur is not None and prev is not None) else None
+            if cur is None:
+                continue
+            color = '#58a6ff'
+            if d:
+                color = '#3fb950' if (d > 0) == good_up else '#f85149'
+            kpis.append((label, fmt(cur, unit), delta_sub(d, unit, good_up), color))
+        kpi_html = render_kpis(kpis)
+
+        # Run-history table (last 30)
+        rows = []
+        for e in reversed(hist[-30:]):
+            def num(key, f='{:.1f}', cls=None):
+                v = e.get(key)
+                if v is None:
+                    return '—'
+                return {'text': f.format(v), 'class': cls} if cls else f.format(v)
+            pnl, ret = e.get('total_pnl', 0), e.get('portfolio_return_pct', 0)
+            rows.append([
+                e.get('date', ''), e.get('stock_count', 0),
+                {'text': f'₹{pnl:,.0f}', 'class': 'positive' if pnl >= 0 else 'negative'},
+                {'text': f'{ret:.2f}%', 'class': 'positive' if ret >= 0 else 'negative'},
+                num('avg_composite_score'), num('avg_rsi', '{:.0f}'), num('avg_sharpe', '{:.2f}'),
+                num('stage2_count', '{}', 'positive'), num('stage4_count', '{}', 'negative'),
+                num('stage4_capital_pct', '{:.1f}%'), num('at_risk_capital_pct', '{:.1f}%'),
+                {'text': e.get('buy_count', 0), 'class': 'positive'},
+                {'text': e.get('sell_count', 0), 'class': 'negative'},
+                {'text': e.get('hold_count', 0), 'class': 'neutral'},
+            ])
+        table = render_table(['Date', 'Stocks', 'P&L', 'Return%', 'Score', 'RSI', 'Sharpe', 'S2', 'S4',
+                              'S4 Capital', 'At-Risk Capital', 'Buy', 'Sell', 'Hold'], rows)
+
+        how = get_how_it_works('How This Report Works', [
+            ('Tracking', 'After each analysis run, key portfolio metrics are saved to performance_history.json (one entry per day)'),
+            ('KPIs', '▲/▼ compare the current run with the previous run; green = improving, red = deteriorating'),
+            ('Stage mix', 'Count of holdings per Minervini stage and % of capital (market value) in Stage 4 / Stage 3+4'),
+            ('At-risk capital', 'Rising capital in Stage 3+4 means the portfolio is drifting into topping/declining names — trim/exit candidates'),
+            ('Charts', 'Each tab shows one trend; hover for crosshair values'),
         ])
 
-        html = f"""<!DOCTYPE html>
+        def chart(div):
+            return f"<div id='{div}' style='height:380px'></div>"
+
+        tabs = render_tabs('pt', [
+            ('💰 P&amp;L &amp; Return', chart('pnlChart'), None),
+            ('🧭 Stage Mix', chart('stageChart'), None),
+            ('🎯 Score', chart('scoreChart'), None),
+            ('📶 Signals', chart('signalChart'), None),
+            ('📉 RSI &amp; Sharpe', chart('rsiSharpeChart'), None),
+            ('📋 Run History', table, min(len(hist), 30)),
+            ('📖 Guide', how, None),
+        ])
+
+        return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Performance Trend Report</title>
-<script src="https://cdn.plot.ly/plotly-latest.min.js"></script>
+<script src="{PLOTLY_CDN}"></script>
 <style>{get_base_css()}</style>
 <script>{get_sortable_table_js()}</script>
 </head>
 <body>
-{nav}
+{get_nav_bar('Performance Trend')}
 <div class="container">
 <h1>📈 Performance Trend Report</h1>
-<p class="subtitle">Generated {ts} | {len(hist)} data points tracked</p>
-
-<div class="cards">
-  <div class="card">
-    <div class="label">Portfolio Return</div>
-    <div class="value" style="color:{'#4CAF50' if summary.get('return_current',0)>=0 else '#f44336'}">{summary.get('return_current',0):.2f}%</div>
-    <div class="delta">vs last: {arrow(summary.get('return_delta',0))}</div>
-  </div>
-  <div class="card">
-    <div class="label">Total P&L</div>
-    <div class="value" style="color:{'#4CAF50' if summary.get('pnl_current',0)>=0 else '#f44336'}">₹{summary.get('pnl_current',0):,.0f}</div>
-    <div class="delta">vs last: {arrow(summary.get('pnl_delta',0))}</div>
-  </div>
-  <div class="card">
-    <div class="label">Health Score</div>
-    <div class="value">{summary.get('health_current',0):.1f}</div>
-    <div class="delta">vs last: {arrow(summary.get('health_delta',0))}</div>
-  </div>
-  <div class="card">
-    <div class="label">5-Run Avg Return</div>
-    <div class="value">{summary.get('avg5_return',0):.2f}%</div>
-  </div>
-  <div class="card">
-    <div class="label">Signals</div>
-    <div class="value" style="font-size:1em">
-      <span style="color:#4CAF50">Buy {summary.get('buy_count',0)}</span> |
-      <span style="color:#FF9800">Hold {summary.get('hold_count',0)}</span> |
-      <span style="color:#f44336">Sell {summary.get('sell_count',0)}</span>
-    </div>
-  </div>
+<p class="subtitle">Generated {ts} | {len(hist)} runs tracked | last compared: {summary.get('previous_date', '')} → {summary.get('current_date', '')}</p>
+{kpi_html}
+{tabs}
+<div class="footer">Performance Trend Report &bull; Generated by Portfolio Analysis System</div>
 </div>
-
-{how_it_works}
-
-<!-- Charts -->
-<div class="section">
-<h2>📊 Trend Charts</h2>
-<div id="pnlChart" class="chart-container"></div>
-<div id="scoreChart" class="chart-container"></div>
-<div id="rsiSharpeChart" class="chart-container"></div>
-</div>
-
-<!-- History Table -->
-<div class="section">
-<h2>📋 Run History (Last 30)</h2>
-<p class="sort-hint">Click any column header to sort</p>
-<div class="table-wrapper">
-<table>
-<thead><tr>
-  <th onclick="sortTable(this)">Date</th><th onclick="sortTable(this)">Stocks</th><th onclick="sortTable(this)">P&L</th><th onclick="sortTable(this)">Return%</th><th onclick="sortTable(this)">Comp.Score</th>
-  <th onclick="sortTable(this)">RSI</th><th onclick="sortTable(this)">Sharpe</th><th onclick="sortTable(this)">Buy</th><th onclick="sortTable(this)">Sell</th><th onclick="sortTable(this)">Hold</th>
-</tr></thead>
-<tbody>{table_rows}</tbody>
-</table>
-</div>
-</div>
-
-<div class="footer">
-Performance Trend Report &bull; Generated by Portfolio Analysis System
-</div>
-</div>
-
 <script>
-var dates = {json.dumps(dates)};
-var pnl = {json.dumps(pnl_vals)};
-var ret = {json.dumps(ret_vals)};
-var scores = {json.dumps(score_vals)};
-var rsi = {json.dumps(rsi_vals)};
-var sharpe = {json.dumps(sharpe_vals)};
-
-var layout = {{
-  paper_bgcolor:'#161b22', plot_bgcolor:'#0d1117',
-  font:{{color:'#c9d1d9'}}, margin:{{t:40,b:40,l:60,r:30}},
-  xaxis:{{gridcolor:'#21262d'}}, yaxis:{{gridcolor:'#21262d'}},
-  height: 300
-}};
-
-Plotly.newPlot('pnlChart',[
-  {{x:dates, y:pnl, type:'scatter', mode:'lines+markers', name:'P&L (₹)', line:{{color:'#4CAF50',width:2}}}},
-  {{x:dates, y:ret, type:'scatter', mode:'lines+markers', name:'Return %', yaxis:'y2', line:{{color:'#2196F3',width:2}}}}
-], Object.assign({{}}, layout, {{
-  title:'P&L and Return % Over Time',
-  yaxis:{{title:'P&L (₹)',gridcolor:'#21262d'}},
-  yaxis2:{{title:'Return %',overlaying:'y',side:'right',gridcolor:'#21262d'}}
-}}));
-
-Plotly.newPlot('scoreChart',[
-  {{x:dates, y:scores, type:'scatter', mode:'lines+markers', name:'Composite Score', fill:'tozeroy',
-    line:{{color:'#FF9800',width:2}}, fillcolor:'rgba(255,152,0,0.1)'}}
-], Object.assign({{}}, layout, {{title:'Avg Composite Score Trend', yaxis:{{title:'Score',range:[0,100],gridcolor:'#21262d'}}}}));
-
-Plotly.newPlot('rsiSharpeChart',[
-  {{x:dates, y:rsi, type:'scatter', mode:'lines+markers', name:'Avg RSI', line:{{color:'#9C27B0',width:2}}}},
-  {{x:dates, y:sharpe, type:'scatter', mode:'lines+markers', name:'Avg Sharpe', yaxis:'y2', line:{{color:'#00BCD4',width:2}}}}
-], Object.assign({{}}, layout, {{
-  title:'RSI and Sharpe Ratio Trends',
-  yaxis:{{title:'RSI',gridcolor:'#21262d'}},
-  yaxis2:{{title:'Sharpe',overlaying:'y',side:'right',gridcolor:'#21262d'}}
-}}));
+const D = {json.dumps(data, separators=(',', ':'), default=_json_default)};
+const SPK = {{showspikes:true, spikemode:'across', spikesnap:'cursor', spikethickness:1, spikedash:'dot', spikecolor:'#8b949e', gridcolor:'#21262d'}};
+function L(title, extra) {{
+  return Object.assign({{template:'plotly_dark', paper_bgcolor:'#161b22', plot_bgcolor:'#0d1117', font:{{color:'#c9d1d9'}},
+    hovermode:'closest', height:380, margin:{{t:40,b:40,l:60,r:60}}, title:{{text:title, font:{{size:14}}}},
+    legend:{{bgcolor:'rgba(22,27,34,0.9)', orientation:'h', y:-0.15}}, xaxis:Object.assign({{}}, SPK),
+    yaxis:Object.assign({{}}, SPK)}}, extra || {{}});
+}}
+const CFG = {{responsive:true, displaylogo:false}};
+const line = (y, name, color, extra) => Object.assign({{x:D.dates, y:y, type:'scatter', mode:'lines+markers', name:name,
+  line:{{color:color, width:2}}, connectgaps:false}}, extra || {{}});
+Plotly.newPlot('pnlChart', [line(D.pnl, 'P&L (₹)', '#3fb950'), line(D.ret, 'Return %', '#58a6ff', {{yaxis:'y2'}})],
+  L('P&L and Return % Over Time', {{yaxis:Object.assign({{title:{{text:'P&L (₹)'}}}}, SPK),
+    yaxis2:{{title:{{text:'Return %'}}, overlaying:'y', side:'right', gridcolor:'#21262d'}}}}), CFG);
+Plotly.newPlot('stageChart', [
+  {{x:D.dates, y:D.s2, type:'bar', name:'Stage 2', marker:{{color:'#3fb950'}}}},
+  {{x:D.dates, y:D.s1, type:'bar', name:'Stage 1', marker:{{color:'#8b949e'}}}},
+  {{x:D.dates, y:D.s3, type:'bar', name:'Stage 3', marker:{{color:'#d29922'}}}},
+  {{x:D.dates, y:D.s4, type:'bar', name:'Stage 4', marker:{{color:'#f85149'}}}},
+  line(D.s4cap, 'Capital in S4 %', '#ff7b72', {{yaxis:'y2'}}), line(D.riskcap, 'Capital S3+S4 %', '#f0883e', {{yaxis:'y2', line:{{dash:'dot', color:'#f0883e'}}}})
+], L('Stage Mix & Capital at Risk', {{barmode:'stack', yaxis:Object.assign({{title:{{text:'Holdings'}}}}, SPK),
+    yaxis2:{{title:{{text:'% of capital'}}, overlaying:'y', side:'right', range:[0,100], gridcolor:'#21262d'}}}}), CFG);
+Plotly.newPlot('scoreChart', [line(D.score, 'Avg Composite Score', '#d29922', {{fill:'tozeroy', fillcolor:'rgba(210,153,34,0.1)'}}),
+  line(D.tt, 'Avg TT Score (0-8)', '#a371f7', {{yaxis:'y2'}})],
+  L('Avg Composite & Trend-Template Score', {{yaxis:Object.assign({{title:{{text:'Score'}}, range:[0,100]}}, SPK),
+    yaxis2:{{title:{{text:'TT'}}, overlaying:'y', side:'right', range:[0,8], gridcolor:'#21262d'}}}}), CFG);
+Plotly.newPlot('signalChart', [
+  {{x:D.dates, y:D.buy, type:'bar', name:'Buy', marker:{{color:'#3fb950'}}}},
+  {{x:D.dates, y:D.hold, type:'bar', name:'Hold', marker:{{color:'#d29922'}}}},
+  {{x:D.dates, y:D.sell, type:'bar', name:'Sell', marker:{{color:'#f85149'}}}}
+], L('Signal Distribution', {{barmode:'stack'}}), CFG);
+Plotly.newPlot('rsiSharpeChart', [line(D.rsi, 'Avg RSI', '#a371f7'), line(D.sharpe, 'Avg Sharpe', '#39c5cf', {{yaxis:'y2'}})],
+  L('RSI and Sharpe Ratio Trends', {{yaxis:Object.assign({{title:{{text:'RSI'}}}}, SPK),
+    yaxis2:{{title:{{text:'Sharpe'}}, overlaying:'y', side:'right', gridcolor:'#21262d'}}}}), CFG);
 </script>
 </body></html>"""
-        return html

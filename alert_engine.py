@@ -19,7 +19,10 @@ from datetime import datetime, date
 from typing import Dict, List, Optional
 from config_manager import get_config
 from data_utils import clean_close_nan
-from report_style import get_base_css, get_sortable_table_js, get_nav_bar, get_how_it_works, render_table
+from report_style import (
+    get_base_css, get_sortable_table_js, get_nav_bar, get_how_it_works, render_table,
+    render_tabs, render_filter_bar, render_kpis, tag_pill, symbol_link, base_symbol, html_escape, _slug,
+)
 
 
 class AlertEngine:
@@ -48,6 +51,10 @@ class AlertEngine:
         # Stock must underperform the benchmark drawdown by at least this many
         # percentage points (over the trailing window) to flag underperformance.
         self.rel_underperf_pct = alert_cfg.get("relative_underperformance_pct", 10)
+        # De-noising: what counts as "fresh" and as a "material" position
+        self.fresh_days = int(alert_cfg.get("fresh_event_days", 3))
+        self.material_ew_mult = float(alert_cfg.get("material_weight_ew_multiple", 1.5))
+        self.material_weight_pct = float(alert_cfg.get("material_weight_pct", 2.0))
 
         # Optional time-series inputs for event-based (crossover) alerts
         self.history = self._index_history(historical_data)
@@ -99,7 +106,11 @@ class AlertEngine:
             sym = row.get('Symbol', '?')
             if sym in self.history:
                 alerts.extend(self._check_crossovers(sym, self.history[sym]))
-                alerts.extend(self._check_relative_drawdown(sym, self.history[sym]))
+                st = row.get('Stage')
+                # Only meaningful as hidden weakness inside an uptrend; Stage 3/4 have their own alerts
+                # and forward relative weakness is covered by the weekly RRG.
+                if not pd.isna(st) and int(st) == 2:
+                    alerts.extend(self._check_relative_drawdown(sym, self.history[sym]))
 
         # Sort: Critical first, then Warning, then Info
         severity_order = {self.SEVERITY_CRITICAL: 0, self.SEVERITY_WARNING: 1, self.SEVERITY_INFO: 2}
@@ -123,6 +134,26 @@ class AlertEngine:
         print(f"✅ Alert report saved: {filepath} ({c_count} critical, {w_count} warnings, {i_count} info)")
         return filepath
 
+    SEVERITY_RANK = {"Critical": 0, "Warning": 1, "Info": 2}
+
+    def consolidate(self, alerts: Optional[List[Dict]] = None) -> List[Dict]:
+        """One row per stock: highest severity, all alert types, joined descriptions."""
+        alerts = self.scan_alerts() if alerts is None else alerts
+        by_sym: Dict[str, Dict] = {}
+        for a in alerts:
+            e = by_sym.setdefault(a['symbol'], {'symbol': a['symbol'], 'severity': a['severity'],
+                                                'types': [], 'details': []})
+            if self.SEVERITY_RANK[a['severity']] < self.SEVERITY_RANK[e['severity']]:
+                e['severity'] = a['severity']
+            if a['type'] not in e['types']:
+                e['types'].append(a['type'])
+                e['details'].append((a['severity'], a['type'], a['description']))
+        out = list(by_sym.values())
+        for e in out:
+            e['details'].sort(key=lambda d: self.SEVERITY_RANK[d[0]])
+        out.sort(key=lambda e: (self.SEVERITY_RANK[e['severity']], e['symbol']))
+        return out
+
     def get_summary(self) -> Dict:
         """Return a brief summary for embedding in master report."""
         alerts = self.scan_alerts()
@@ -132,96 +163,132 @@ class AlertEngine:
             'warning': len([a for a in alerts if a['severity'] == self.SEVERITY_WARNING]),
             'info': len([a for a in alerts if a['severity'] == self.SEVERITY_INFO]),
             'top_alerts': alerts[:5],  # first 5 for quick display
+            'stocks': {sev: len([e for e in self.consolidate(alerts) if e['severity'] == sev])
+                       for sev in ('Critical', 'Warning', 'Info')},
         }
 
     # ------------------------------------------------------------------
     # Alert detection per stock
     # ------------------------------------------------------------------
     def _check_stock(self, row) -> List[Dict]:
+        """Snapshot + forward-looking alerts for one holding.
+
+        Severity policy (de-noised): CRITICAL only for *fresh* breakdowns or a
+        *material* position in Stage 4; persistent states are WARNING (exit
+        backlog) and setups/opportunities are INFO. Backward-looking metrics
+        (Sharpe/Sortino, distance from 52w high) are context, not alarms.
+        """
         alerts = []
         sym = row.get('Symbol', '?')
-        rsi = row.get('RSI', 50)
-        rs = row.get('RS', 0)
-        rs_trend = row.get('RS_Trend', '')
-        cmp = row.get('CMP', 0)
-        wema21 = row.get('WEMA21', cmp)
-        dsma200 = row.get('SMA200', cmp)  # Use current SMA200, not displaced
-        h52_chg = row.get('52wHCh%', 0)
-        l52_chg = row.get('52wLCh%', 0)
-        rel_vol = row.get('Relative_Volume', 0)
-        sharpe = row.get('Sharpe_Ratio', 0)
-        sortino = row.get('Sortino_Ratio', 0)
-        pl_pct = row.get('Profit_Loss_Pct', 0)
-        score = row.get('Composite_Score', 50)
-        stage = int(row.get('Stage', 1)) if not pd.isna(row.get('Stage', 1)) else 1
-        tt_score = int(row.get('TT_Score', 0)) if not pd.isna(row.get('TT_Score', 0)) else 0
 
-        # Stage-based alerts (Minervini)
-        if stage == 4:
-            alerts.append(self._alert(sym, self.SEVERITY_CRITICAL, "Stage 4 — Declining",
-                f"Stock in Stage 4 (bearish MA stack, TT {tt_score}/8). Exit or avoid new positions.",
-                f"Minervini Stage 4 detected — price below all key SMAs, downtrend confirmed."))
-        elif stage == 3:
-            alerts.append(self._alert(sym, self.SEVERITY_WARNING, "Stage 3 — Topping",
-                f"Stock in Stage 3 (distribution, TT {tt_score}/8). Take profits or tighten stop-loss.",
-                f"MAs converging, momentum fading — potential transition to Stage 4."))
-        elif stage == 2 and tt_score >= 7:
-            alerts.append(self._alert(sym, self.SEVERITY_INFO, "Stage 2 — Prime Uptrend",
-                f"Full Trend Template ({tt_score}/8). Strong bullish setup for adding.",
-                f"Minervini Trend Template nearly perfect — ideal for swing entries."))
+        def num(col, default=0.0):
+            v = row.get(col, default)
+            try:
+                return default if v is None or pd.isna(v) else float(v)
+            except (TypeError, ValueError):
+                return default
 
-        # MA crossover proximity
-        if cmp > 0 and wema21 > 0:
-            gap_pct = abs(cmp - wema21) / wema21 * 100
-            if gap_pct <= self.ma_proximity_pct:
-                direction = "crossing above" if cmp > wema21 else "crossing below"
-                alerts.append(self._alert(sym, self.SEVERITY_INFO, "Weekly EMA 21 Crossover",
-                    f"CMP ₹{cmp:.0f} is {direction} Weekly EMA 21 (₹{wema21:.0f}), gap {gap_pct:.1f}%.",
-                    f"Price within {self.ma_proximity_pct}% of Weekly EMA 21, potential trend change."))
+        cmp = num('CMP')
+        wema21 = num('WEMA21', cmp)
+        h52_chg = num('52wHCh%')
+        rel_vol = num('Relative_Volume')
+        pl_pct = num('Profit_Loss_Pct')
+        stage = int(num('Stage', 0))
+        tt_score = int(num('TT_Score'))
+        weight = num('Weight_%', num('Percentage_Allocation'))
+        ew = 100.0 / max(len(self.dataset), 1)
+        material = weight >= min(self.material_ew_mult * ew, self.material_weight_pct)
+        stage_change = str(row.get('Stage_Change', '') or '')
+        recent_stage = bool(stage_change) and not stage_change.startswith(str(stage))
+        fresh_stage = recent_stage and str(row.get('Stage_Change_Age', '5D') or '5D') == '5D'
+        stop_days = int(num('Stop_Breached_Days'))
+        risk_to_stop = num('Risk_To_Stop_%', 1.0)
+        days_below_200 = int(num('Days_Below_SMA200'))
+        quad = str(row.get('RRG_Quadrant', '') or '')
+        quad_3w = str(row.get('RRG_Quadrant_3W', '') or '')
+        heading = num('RRG_Heading', -1)
+        dist_pivot = row.get('Dist_To_Pivot_%')
+        vc = num('Vol_Contraction', 1.0)
+        dd_txt = f" Down {h52_chg:.0f}% from 52w high." if h52_chg < self.drawdown_threshold else ""
 
-        if cmp > 0 and dsma200 > 0:
-            gap_pct = abs(cmp - dsma200) / dsma200 * 100
-            if gap_pct <= self.ma_proximity_pct:
-                direction = "crossing above" if cmp > dsma200 else "crossing below"
-                alerts.append(self._alert(sym, self.SEVERITY_WARNING, "SMA 200 Crossover",
-                    f"CMP ₹{cmp:.0f} is {direction} SMA 200 (₹{dsma200:.0f}), gap {gap_pct:.1f}%.",
-                    f"Price within {self.ma_proximity_pct}% of 200-day MA, significant trend signal."))
+        rs_recovering = quad in ('Leading', 'Improving') and (0 <= heading <= 120 or heading >= 330) and risk_to_stop > 0
 
-        # High drawdown
-        if h52_chg < self.drawdown_threshold:
-            alerts.append(self._alert(sym, self.SEVERITY_CRITICAL, "High Drawdown",
-                f"Down {h52_chg:.0f}% from 52-week high. Review position for potential exit.",
-                f"52wHCh% is {h52_chg:.0f}%, exceeding the {self.drawdown_threshold}% threshold."))
+        # ---- Stage 4 ----
+        if stage == 4 and rs_recovering:
+            alerts.append(self._alert(sym, self.SEVERITY_WARNING, "Stage 4 — RS Recovering",
+                f"Price still in Stage 4 but weekly RRG is {quad} heading {row.get('RRG_Heading_Label', '')} and the stop holds. "
+                f"Trim, keep a hard stop at ₹{num('Stop_Level'):.0f}; watch for Stage 1 base.",
+                "Stage 4 + RRG Leading/Improving with N/NE/E heading + price above chandelier stop (avoids false exit)."))
+        elif stage == 4:
+            if fresh_stage and stage_change.endswith('4'):
+                alerts.append(self._alert(sym, self.SEVERITY_CRITICAL, "New Stage 4",
+                    f"Entered Stage 4 ({stage_change}) within the last week — downtrend just confirmed.{dd_txt} Exit / do not average down.",
+                    "Minervini stage today vs 5 sessions ago (same classifier on historical data)."))
+            elif material:
+                alerts.append(self._alert(sym, self.SEVERITY_CRITICAL, "Large Position in Stage 4",
+                    f"{weight:.2f}% of portfolio ({weight/ew:.1f}× equal weight) is in a Stage 4 downtrend.{dd_txt} Reduce first.",
+                    f"Stage 4 and weight ≥ {self.material_ew_mult}× equal weight or ≥ {self.material_weight_pct}%."))
+            elif recent_stage and stage_change.endswith('4'):
+                alerts.append(self._alert(sym, self.SEVERITY_WARNING, "Recent Stage 4",
+                    f"Entered Stage 4 ({stage_change}) within the last month.{dd_txt} Exit on the next rally.",
+                    "Minervini stage today vs 21 sessions ago."))
+            else:
+                alerts.append(self._alert(sym, self.SEVERITY_WARNING, "Stage 4 (ongoing)",
+                    f"Persistent Stage 4 downtrend (TT {tt_score}/8).{dd_txt} Exit backlog — sell into rallies.",
+                    "Stage 4 for > 1 month — chronic state, not a new event."))
+        elif stage == 3 and recent_stage and stage_change.endswith('3'):
+            alerts.append(self._alert(sym, self.SEVERITY_WARNING, "New Stage 3 — Topping",
+                f"Moved {stage_change}: distribution starting. Tighten stop to ₹{num('Stop_Level'):.0f} / book partial profit.",
+                "Fresh transition into Stage 3 within the last month."))
+        elif stage == 2 and tt_score >= 7 and quad in ('Leading', 'Improving') and risk_to_stop > 0:
+            alerts.append(self._alert(sym, self.SEVERITY_INFO, "Prime Uptrend",
+                f"Stage 2, TT {tt_score}/8, RRG {quad}. Add on pullbacks; stop ₹{num('Stop_Level'):.0f} ({risk_to_stop:.1f}% risk).",
+                "Full Trend Template + improving/leading relative rotation."))
 
-        # Volume spike
-        if rel_vol >= self.volume_spike:
-            alerts.append(self._alert(sym, self.SEVERITY_INFO, "Volume Spike",
-                f"Relative volume {rel_vol:.1f}x — unusual activity detected.",
-                f"Volume is {rel_vol:.1f}x the 20-day average, threshold is {self.volume_spike}x."))
+        # ---- Fresh stop breach (chandelier exit) ----
+        if 1 <= stop_days <= self.fresh_days and stage != 4:  # Stage 4 already carries the exit alert
+            sev = self.SEVERITY_CRITICAL if stage == 3 else self.SEVERITY_WARNING
+            alerts.append(self._alert(sym, sev, "Stop Breached",
+                f"Closed below chandelier stop ₹{num('Stop_Level'):.0f} for {stop_days} session(s). Exit or justify the hold.",
+                "Chandelier Exit = HighestHigh(22) − 3×ATR(22); fresh = breached within the last "
+                f"{self.fresh_days} sessions."))
 
-        # Risk deterioration
-        if sharpe < 0 and sortino < 0:
-            alerts.append(self._alert(sym, self.SEVERITY_CRITICAL, "Risk Deterioration",
-                f"Both Sharpe ({sharpe:.2f}) and Sortino ({sortino:.2f}) are negative. Poor risk-return.",
-                "Negative risk-adjusted returns on both measures — review position urgency."))
+        # ---- Fresh SMA200 loss (multi-day window catches what a 1-day check misses) ----
+        if 2 <= days_below_200 <= self.fresh_days and stage != 4:
+            alerts.append(self._alert(sym, self.SEVERITY_WARNING, "Below SMA 200 (fresh)",
+                f"{days_below_200} sessions below the 200-day MA — confirm or reclaim quickly.",
+                f"Consecutive closes below SMA200 between 2 and {self.fresh_days}."))
 
-        # Contrarian opportunity (near 52w low with positive RS)
-        if l52_chg <= 5 and rs > 0:
-            alerts.append(self._alert(sym, self.SEVERITY_INFO, "Contrarian Opportunity",
-                f"Within {l52_chg:.0f}% of 52-week low but RS is positive ({rs:.2f}).",
-                "Stock near 52-week low but outperforming benchmark — potential reversal."))
+        # ---- Relative rotation: leadership fading ----
+        if quad_3w == 'Leading' and quad == 'Weakening' and 180 <= heading <= 300:
+            alerts.append(self._alert(sym, self.SEVERITY_WARNING, "Leadership Fading",
+                f"RRG Leading → Weakening in 3 weeks, heading {row.get('RRG_Heading_Label', '')}. Trim / tighten stops.",
+                "Weekly JdK RRG vs NIFTY 500: quadrant 3 weeks ago vs now + heading."))
 
-        # Profit protection
-        if pl_pct > self.profit_protect_pct and rsi > 65 and cmp < wema21:
-            alerts.append(self._alert(sym, self.SEVERITY_WARNING, "Profit Protection",
-                f"Profit {pl_pct:.0f}% at risk — RSI {rsi:.0f} declining, below Weekly EMA 21.",
-                f"Stock has >{self.profit_protect_pct}% profit but momentum is fading."))
+        # ---- Profit protection (forward: profit at risk if the stop is near/breached) ----
+        if pl_pct > self.profit_protect_pct and stop_days >= 1 and stage != 4:
+            alerts.append(self._alert(sym, self.SEVERITY_WARNING, "Profit at Risk",
+                f"+{pl_pct:.0f}% open profit but price is below its chandelier stop ₹{num('Stop_Level'):.0f}"
+                f"{' and Weekly EMA 21' if cmp < wema21 else ''}. Lock gains.",
+                f"Profit > {self.profit_protect_pct}% and close below the trailing (chandelier) stop."))
 
-        # RS deterioration (momentum leadership fading even while in uptrend)
-        if rs_trend == 'Falling' and rs > 0 and stage in (2, 3):
-            alerts.append(self._alert(sym, self.SEVERITY_INFO, "RS Momentum Fading",
-                f"Relative strength is declining ({rs:.1f} now vs higher a month ago).",
-                "RS_Trend = Falling while still outperforming — early leadership-rotation warning."))
+        # ---- Opportunities ----
+        try:
+            dp = float(dist_pivot)
+        except (TypeError, ValueError):
+            dp = None
+        if stage in (1, 2) and dp is not None and 0 <= dp <= 5 and vc < 0.8 and risk_to_stop > 0:
+            alerts.append(self._alert(sym, self.SEVERITY_INFO, "Breakout Setup",
+                f"{dp:.1f}% below pivot ₹{num('Pivot_High'):.0f} with volatility contracting ({vc:.2f}). Buy-stop above pivot.",
+                "Stage 1/2, within 5% of 30-session high, 10d/50d volatility ratio < 0.8."))
+        if quad == 'Improving' and 0 <= heading <= 90 and stage in (1, 2):
+            alerts.append(self._alert(sym, self.SEVERITY_INFO, "Rotating Into Leadership",
+                f"RRG Improving heading NE ({heading:.0f}°) in Stage {stage}. Watchlist for entry.",
+                "Weekly RRG Improving quadrant with north-east heading."))
+        if rel_vol >= self.volume_spike and num('Daily_Change_%') > 0 and stage in (1, 2):
+            alerts.append(self._alert(sym, self.SEVERITY_INFO, "Volume Thrust",
+                f"Relative volume {rel_vol:.1f}x on an up day in Stage {stage} — institutional demand.",
+                f"Volume ≥ {self.volume_spike}x 20-day average with positive close."))
 
         return alerts
 
@@ -291,7 +358,7 @@ class AlertEngine:
         if len(rsi) >= 2 and not pd.isna(rsi.iloc[-2]):
             r_now, r_prev = rsi.iloc[-1], rsi.iloc[-2]
             if r_prev >= self.rsi_overbought and r_now < self.rsi_overbought:
-                alerts.append(self._alert(sym, self.SEVERITY_WARNING, "RSI Rolled Over",
+                alerts.append(self._alert(sym, self.SEVERITY_INFO, "RSI Rolled Over",
                     f"RSI dropped back below {self.rsi_overbought} (now {r_now:.0f}) — overbought unwinding.",
                     f"RSI crossed down through {self.rsi_overbought}, a momentum-exhaustion trigger."))
             elif r_prev <= self.rsi_oversold and r_now > self.rsi_oversold:
@@ -334,82 +401,90 @@ class AlertEngine:
     # ------------------------------------------------------------------
     def _build_html(self, alerts: List[Dict]) -> str:
         ts = datetime.now().strftime('%Y-%m-%d %H:%M')
-        c_count = len([a for a in alerts if a['severity'] == self.SEVERITY_CRITICAL])
-        w_count = len([a for a in alerts if a['severity'] == self.SEVERITY_WARNING])
-        i_count = len([a for a in alerts if a['severity'] == self.SEVERITY_INFO])
+        rows_c = self.consolidate(alerts)
+        sev_color = {'Critical': '#f85149', 'Warning': '#d29922', 'Info': '#58a6ff'}
+        meta = {}
+        if not self.dataset.empty and 'Symbol' in self.dataset.columns:
+            for _, r in self.dataset.iterrows():
+                meta[r['Symbol']] = r
 
-        sev_color = {'Critical': '#f44336', 'Warning': '#FF9800', 'Info': '#2196F3'}
-        sev_icon = {'Critical': '🔴', 'Warning': '🟡', 'Info': '🔵'}
+        def table_for(entries, tid):
+            rows, attrs = [], []
+            for e in entries:
+                r = meta.get(e['symbol'], {})
+                g = lambda c, d=None: (r.get(c, d) if hasattr(r, 'get') else d)
+                wt = g('Weight_%', g('Percentage_Allocation', 0)) or 0
+                stage = g('Stage')
+                st = '—' if stage is None or pd.isna(stage) else str(int(stage))
+                det = '<br>'.join(f"<span style='color:{sev_color[s_]}'>●</span> <b>{html_escape(t)}</b>: {html_escape(d)}"
+                                  for s_, t, d in e['details'])
+                tags = ''.join(tag_pill(t, sev_color[s_]) for s_, t, _ in e['details'])
+                rows.append([
+                    {'text': symbol_link(e['symbol']), 'html': True},
+                    {'text': f"<span style='color:{sev_color[e['severity']]};font-weight:700'>{e['severity']}</span>", 'html': True},
+                    {'text': tags, 'html': True},
+                    f"{float(wt):.2f}%", st, str(g('RRG_Quadrant', '—') or '—'), str(g('Signal', '—') or '—'),
+                    {'text': det, 'html': True, 'class': 'det'},
+                ])
+                attrs.append({'data-tags': ' '.join(_slug(t) for t in e['types']) + f" sev-{e['severity'].lower()}",
+                              'data-sym': base_symbol(e['symbol'])})
+            if not rows:
+                return "<p style='color:#3fb950;padding:20px'>✅ Nothing here.</p>"
+            types = {}
+            for e in entries:
+                for s_, t, _ in e['details']:
+                    types.setdefault(t, [0, sev_color[s_]])[0] += 1
+            chips = [(_slug(t), t, n, c) for t, (n, c) in sorted(types.items(), key=lambda kv: -kv[1][0])]
+            bar = render_filter_bar(tid, [('Alert type', chips)])
+            return bar + render_table(['Symbol', 'Severity', 'Alerts', 'Weight', 'Stage', 'RRG', 'Signal', 'Details'],
+                                      rows, table_id=tid, row_attrs=attrs, sort_hint=False)
 
-        table_rows = []
-        for a in alerts:
-            sc = sev_color[a['severity']]
-            icon = sev_icon[a['severity']]
-            table_rows.append([
-                {'text': icon, 'align': 'center', 'html': True},
-                {'text': f'<span style="color:{sc};font-weight:bold">{a["severity"]}</span>', 'html': True},
-                {'text': f'<b>{a["symbol"]}</b>', 'html': True},
-                a['type'],
-                a['description'],
-                {'text': a['methodology'], 'class': 'methodology-cell'},
-            ])
-
-        table_html = render_table(
-            ['', 'Severity', 'Symbol', 'Type', 'Description', 'How Detected'],
-            table_rows,
-        )
-
-        nav = get_nav_bar('Alert Conditions')
-        how_it_works = get_how_it_works('How Alerts Are Generated', [
-            ('Stage Alerts', 'Minervini Stage 4 = Critical, Stage 3 = Warning, Stage 2 (TT 7+) = Info'),
-            ('MA Crossovers', f'Price within {self.ma_proximity_pct}% of Weekly EMA 21 or SMA 200 — potential trend change'),
-            ('Crossover Events', 'Actual transitions between sessions: SMA50/200 reclaim or loss, Golden/Death cross, RSI through 70/30'),
-            ('High Drawdown', f'52wHCh% < {self.drawdown_threshold}% — severe decline from 52-week high'),
-            ('Relative Underperformance', f'Stock drawdown exceeds benchmark drawdown by > {self.rel_underperf_pct}pp'),
-            ('Volume Spikes', f'Relative volume >= {self.volume_spike}x average — unusual activity detected'),
-            ('RS Momentum Fading', 'RS_Trend = Falling while still outperforming — leadership rotation warning'),
-            ('Profit Protection', f'>{self.profit_protect_pct}% profit with fading momentum — consider booking'),
+        by = {k: [e for e in rows_c if e['severity'] == k] for k in ('Critical', 'Warning', 'Info')}
+        n_stocks = max(len(self.dataset), 1)
+        def _wt(sym):
+            r = meta.get(sym)
+            if r is None:
+                return 0.0
+            v = r.get('Weight_%', r.get('Percentage_Allocation', 0))
+            return 0.0 if v is None or pd.isna(v) else float(v)
+        w = lambda es: sum(_wt(e['symbol']) for e in es)
+        kpis = render_kpis([
+            ('Act now', len(by['Critical']), f"{w(by['Critical']):.1f}% of capital", '#f85149', '?tab=alerts:critical-act-now'),
+            ('Review', len(by['Warning']), f"{w(by['Warning']):.1f}% of capital", '#d29922', '?tab=alerts:warning-review'),
+            ('Opportunities', len(by['Info']), 'setups & rotation', '#58a6ff', '?tab=alerts:info-opportunities'),
+            ('Clean', n_stocks - len(rows_c), 'no alerts', '#3fb950'),
         ])
-
-        body_table = (
-            "<div class='no-alerts'>✅ No alerts detected — portfolio looks healthy!</div>"
-            if not alerts else table_html
-        )
-
-        html = f"""<!DOCTYPE html>
+        guide = get_how_it_works('How Alerts Are Generated (de-noised, forward-looking)', [
+            ('Critical — act now', f'Only fresh breakdowns: new Stage 4 (transition within 5 sessions), stop breached within {self.fresh_days} sessions in Stage 3, or a material position (≥ {self.material_ew_mult}× equal weight or ≥ {self.material_weight_pct}%) in Stage 4.'),
+            ('Warning — review', 'Chronic or recent (≤1 month) Stage 4 (exit backlog), new Stage 3, fresh stop breach in Stage 1/2, fresh SMA 200 loss, RRG Leading→Weakening, SMA 200 lost today, profit at risk (stop breached with >20% gain), relative underperformance (Stage 2 only), death cross.'),
+            ('Info — opportunities', 'Prime uptrend (Stage 2 TT 7+ with Leading/Improving RRG), breakout setup (≤5% below pivot with volatility contraction), rotating into leadership (Improving + NE), volume thrust, reclaims/golden cross.'),
+            ('Removed as alarms', 'Sharpe/Sortino "risk deterioration", ±2% MA proximity and stand-alone 52-week drawdown — backward-looking or state-based, they created duplicate/false alarms. They remain visible as context in other reports.'),
+            ('One row per stock', 'Alerts are consolidated per holding (highest severity wins); chips filter by alert type; click a symbol to open it in the Action Center.'),
+        ])
+        tabs = render_tabs('alerts', [
+            ('🔴 Critical — act now', table_for(by['Critical'], 'al-crit'), len(by['Critical']), '#f85149'),
+            ('🟡 Warning — review', table_for(by['Warning'], 'al-warn'), len(by['Warning']), '#d29922'),
+            ('🔵 Info — opportunities', table_for(by['Info'], 'al-info'), len(by['Info']), '#58a6ff'),
+            ('📋 All', table_for(rows_c, 'al-all'), len(rows_c)),
+            ('🧭 Guide', guide),
+        ])
+        nav = get_nav_bar('Alert Conditions')
+        return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Alert Conditions Summary</title>
+<title>Alert Conditions</title>
 <style>{get_base_css()}
-  .no-alerts {{ text-align:center; padding:40px; color:#3fb950; font-size:1.3em; }}
-  .methodology-cell {{ color:#8b949e; font-size:0.85em; white-space:normal; }}
+  td.det {{ white-space:normal; min-width:380px; font-size:0.9em; color:#c9d1d9; }}
 </style>
 <script>{get_sortable_table_js()}</script>
 </head>
 <body>
 {nav}
 <div class="container">
-<h1>🚨 Alert Conditions Summary</h1>
-<p class="subtitle">Generated {ts} | {len(alerts)} alerts across {self.dataset.shape[0]} stocks</p>
-
-<div class="cards">
-  <div class="card" style="border-color:#f44336"><div class="label">Critical</div><div class="value" style="color:#f44336">{c_count}</div></div>
-  <div class="card" style="border-color:#FF9800"><div class="label">Warning</div><div class="value" style="color:#FF9800">{w_count}</div></div>
-  <div class="card" style="border-color:#2196F3"><div class="label">Info</div><div class="value" style="color:#2196F3">{i_count}</div></div>
-  <div class="card"><div class="label">Total Alerts</div><div class="value">{len(alerts)}</div></div>
-</div>
-
-{how_it_works}
-
-<div class="section">
-<h2>📋 All Alerts</h2>
-{body_table}
-</div>
-
-<div class="footer">
-Alert Conditions Summary &bull; Generated by Portfolio Analysis System
-</div>
+<h1>🚨 Alert Conditions</h1>
+<p class="subtitle">Generated {ts} &bull; {len(rows_c)} of {n_stocks} holdings flagged &bull; {len(alerts)} signals consolidated per stock</p>
+{kpis}
+{tabs}
 </div>
 </body></html>"""
-        return html

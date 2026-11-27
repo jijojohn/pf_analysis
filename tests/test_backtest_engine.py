@@ -51,3 +51,58 @@ def test_generate_report_writes_file(uptrend_history, tmp_path, monkeypatch):
     with open(path, encoding="utf-8") as f:
         content = f.read()
     assert "Signal Backtest" in content
+
+
+def _series(closes, start="2023-01-02"):
+    return pd.Series(np.asarray(closes, dtype=float), index=pd.bdate_range(start, periods=len(closes)))
+
+
+def test_no_look_ahead_in_event_detection(uptrend_history):
+    bt = SignalBacktester(uptrend_history, benchmark_data=False)
+    close = next(iter(bt.history.values()))
+    full = bt._detect_events(close)
+    cut = 200
+    truncated = bt._detect_events(close.iloc[:cut])
+    for setup in full:
+        assert [i for i in full[setup] if i < cut] == truncated[setup]
+
+
+def test_cooldown_deduplicates_whipsaw_events():
+    bt = SignalBacktester(pd.DataFrame(), benchmark_data=False)
+    # Flat base then a sawtooth around the SMA50 -> reclaim fires every 2 bars without cooldown
+    closes = np.r_[np.full(60, 100.0), np.tile([99.0, 101.0], 20)]
+    bt.cooldown = 0
+    raw = bt._detect_events(_series(closes))["SMA50 Reclaim"]
+    bt.cooldown = 10
+    dedup = bt._detect_events(_series(closes))["SMA50 Reclaim"]
+    assert len(raw) > len(dedup) >= 1
+    assert all(b - a > 10 for a, b in zip(dedup, dedup[1:]))
+
+
+def test_excess_returns_vs_benchmark():
+    # Sawtooth around SMA50 guarantees reclaim events; benchmark rises 0.1%/bar
+    closes = np.r_[np.full(60, 100.0), np.tile([99.0, 101.0], 30), np.full(80, 101.0)]
+    hist = pd.DataFrame({"date": pd.bdate_range("2023-01-02", periods=len(closes)),
+                         "close": closes, "Symbol": "SAW.NS"})
+    bench = pd.DataFrame({"date": pd.bdate_range("2023-01-02", periods=len(closes)),
+                          "close": 1000 * (1.001 ** np.arange(len(closes)))})
+    bt = SignalBacktester(hist, benchmark_data=bench)
+    m = bt.run()["SMA50 Reclaim"][bt.horizons[0]]
+    assert m["count"] > 0
+    assert m["excess_count"] == m["count"]
+    bench_ret = (1.001 ** bt.horizons[0] - 1) * 100
+    assert abs((m["avg"] - m["excess_avg"]) - bench_ret) < 0.02
+    assert m["small_sample"] is (m["count"] < SignalBacktester.SMALL_SAMPLE)
+
+
+def test_no_benchmark_gives_none_excess(uptrend_history):
+    bt = SignalBacktester(uptrend_history, benchmark_data=False)
+    m = bt.run()["SMA50 Reclaim"][bt.horizons[0]]
+    assert m["excess_avg"] is None and m["beat_rate"] is None
+
+
+def test_report_uses_tabs(uptrend_history, tmp_path, monkeypatch):
+    bt = SignalBacktester(uptrend_history, benchmark_data=False)
+    monkeypatch.setattr(bt, "reports_dir", str(tmp_path))
+    html = open(bt.generate_report(), encoding="utf-8").read()
+    assert "class='ui-tabs'" in html and "data-tab-panel='bt:" in html

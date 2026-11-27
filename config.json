@@ -25,10 +25,24 @@
   },
   "technical_indicators": {
     "moving_averages": {
-      "sma_periods": [20, 50, 200],
-      "ema_periods": [12, 26, 50],
-      "wema_periods": [21, 30],
-      "dsma_periods": [50, 200],
+      "sma_periods": [
+        20,
+        50,
+        200
+      ],
+      "ema_periods": [
+        12,
+        26,
+        50
+      ],
+      "wema_periods": [
+        21,
+        30
+      ],
+      "dsma_periods": [
+        50,
+        200
+      ],
       "dsma_displacement": {
         "50": 10,
         "200": 25
@@ -92,8 +106,16 @@
       "very_weak": -10.0
     },
     "52_week_performance": {
-      "high_change_thresholds": [-10, -20, -30],
-      "low_change_thresholds": [10, 20, 30]
+      "high_change_thresholds": [
+        -10,
+        -20,
+        -30
+      ],
+      "low_change_thresholds": [
+        10,
+        20,
+        30
+      ]
     },
     "portfolio_performance": {
       "profit_threshold": 0.05,
@@ -107,11 +129,18 @@
     },
     "price_extension": {
       "dma_200_extension_threshold": 30.0
+    },
+    "risk": {
+      "high_volatility_pct": 55,
+      "low_volatility_pct": 25
     }
   },
   "data_sources": {
     "primary_source": "manual_data",
-    "backup_sources": ["alpha_vantage", "quandl"],
+    "backup_sources": [
+      "alpha_vantage",
+      "quandl"
+    ],
     "update_frequency": "daily",
     "market_hours": {
       "start": "09:15",
@@ -121,7 +150,7 @@
   },
   "report_settings": {
     "date_format": "%Y-%m-%d",
-    "currency_symbol": "\u20b9",
+    "currency_symbol": "₹",
     "decimal_places": 2,
     "include_charts": true,
     "chart_theme": "plotly_dark",
@@ -161,10 +190,17 @@
     "drawdown_threshold": -30,
     "volume_spike_threshold": 3.0,
     "profit_protect_pct": 20,
-    "relative_underperformance_pct": 10
+    "relative_underperformance_pct": 10,
+    "fresh_event_days": 3,
+    "material_weight_ew_multiple": 1.5,
+    "material_weight_pct": 2.0
   },
   "backtest_settings": {
-    "horizons": [5, 21, 63],
+    "horizons": [
+      5,
+      21,
+      63
+    ],
     "rsi_period": 14,
     "rsi_oversold": 30
   },
@@ -179,7 +215,10 @@
     "overweight_pct": 10.0,
     "underweight_pct": 4.0,
     "trim_fraction": 0.3,
-    "max_position_pct": 12.0
+    "max_position_pct": 12.0,
+    "overweight_ew_multiple": 2.0,
+    "underweight_ew_multiple": 0.75,
+    "max_position_ew_multiple": 3.0
   },
   "rrg_settings": {
     "window_weeks": 14,

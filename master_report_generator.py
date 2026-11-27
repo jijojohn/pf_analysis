@@ -47,7 +47,7 @@ class MasterReportGenerator:
                 continue
             
             # New analytics reports
-            if any(tag in filename for tag in ("portfolio_health", "alert_conditions", "performance_trend", "minervini_stage_analysis", "performance_bar_chart", "signal_backtest", "sector_rotation", "rebalance_suggestions", "momentum_rotation", "rrg_analysis")):
+            if any(tag in filename for tag in ("portfolio_health", "alert_conditions", "performance_trend", "minervini_stage_analysis", "performance_bar_chart", "signal_backtest", "sector_rotation", "rebalance_suggestions", "rrg_analysis", "action_center")):
                 report_files["analytics_reports"].append(filename)
             elif "filtered_report" in filename:
                 report_files["filtered_reports"].append(filename)
@@ -162,278 +162,199 @@ class MasterReportGenerator:
         name = re.sub(r'(\d+) (\d+)', r'\1.\2', name)
         return name.strip()
     
+    # Catalog of analytics reports: prefix -> (perspective tab, icon, name, purpose)
+    REPORT_CATALOG = [
+        ("action_center", "act", "🎯", "Action Center", "One prioritized row per holding: act now, exit backlog, protect, opportunities"),
+        ("alert_conditions", "act", "🚨", "Alerts", "De-noised, consolidated per stock — fresh breakdowns vs chronic states vs setups"),
+        ("rebalance_suggestions", "act", "⚖️", "Rebalance", "EXIT / TRIM / ADD with P1–P3 priority, relative to equal weight"),
+        ("rrg_analysis", "trend", "🔄", "Relative Rotation Graph", "Weekly RS-Ratio / RS-Momentum vs NIFTY 500, 3/6-week tails"),
+        ("minervini_stage_analysis", "trend", "📐", "Minervini Stages", "Stage 1–4 classification and 8-point Trend Template"),
+        ("sector_rotation", "trend", "🏭", "Sector Rotation", "Industry RRG, Stage-4 capital per sector, leaderboard"),
+        ("performance_bar_chart", "trend", "📊", "Period Returns", "1W / 1M / 3M / 6M / 1Y returns, absolute and vs benchmark"),
+        ("portfolio_health", "risk", "🏥", "Portfolio Health", "Capital by stage / RRG / traffic light, below-stop capital, concentration"),
+        ("portfolio_drag_analysis", "risk", "🧲", "Drag & Risk Contribution", "Leave-one-out drag, drawdowns, marginal risk contribution"),
+        ("portfolio_optimization", "risk", "🧮", "Optimization & Stress", "Correlation, beta, stress tests, optimal weights"),
+        ("portfolio_report", "perf", "📋", "Portfolio Report", "Full holdings table with charts, signals and stages"),
+        ("performance_trend", "perf", "📈", "Performance Trend", "Run-to-run evolution of P&L, score, Stage-4 capital"),
+        ("signal_backtest", "perf", "🧪", "Signal Backtest", "Forward-return hit rate / expectancy of entry setups"),
+        ("reports_documentation", "docs", "📚", "Documentation", "Every report, indicator and calculation explained"),
+    ]
+    POLARITY_COLOR = {"bullish": "#3fb950", "bearish": "#f85149", "neutral": "#58a6ff"}
+
+    def _latest(self, prefix: str) -> Optional[str]:
+        files = sorted(glob.glob(f"{self.reports_dir}/{prefix}_*.html"), reverse=True)
+        files = [f for f in files if os.path.getsize(f) > 0 and re.search(rf"{prefix}_\d{{8}}\.html$", f)]
+        return os.path.basename(files[0]) if files else None
+
+    def _json(self, prefix: str) -> Dict:
+        import json
+        files = sorted(glob.glob(f"{self.reports_dir}/{prefix}_*.json"), reverse=True)
+        if not files:
+            return {}
+        try:
+            with open(files[0], encoding='utf-8') as f:
+                return json.load(f)
+        except Exception:
+            return {}
+
+    def _pulse(self) -> Dict:
+        csv_files = sorted(glob.glob(f"{self.reports_dir}/comprehensive_dataset_*.csv"), reverse=True)
+        if not csv_files:
+            return {}
+        try:
+            df = pd.read_csv(csv_files[0])
+        except Exception:
+            return {}
+        w = pd.to_numeric(df.get('Weight_%', df.get('Percentage_Allocation', pd.Series(dtype=float))), errors='coerce').fillna(0)
+        tw = w.sum() or 1
+        out = {'n': len(df), 'csv': os.path.basename(csv_files[0])}
+        if 'Composite_Score' in df.columns:
+            out['score'] = float((pd.to_numeric(df['Composite_Score'], errors='coerce').fillna(50) * w).sum() / tw)
+        if 'Profit/Loss' in df.columns:
+            out['pl'] = float(pd.to_numeric(df['Profit/Loss'], errors='coerce').sum())
+        if 'Market_Value' in df.columns:
+            out['mv'] = float(pd.to_numeric(df['Market_Value'], errors='coerce').sum())
+        if 'Signal' in df.columns:
+            out['signals'] = df['Signal'].value_counts().to_dict()
+        if 'Stage' in df.columns:
+            st = pd.to_numeric(df['Stage'], errors='coerce')
+            out['stage_w'] = {k: float(w[st == k].sum() / tw * 100) for k in (1, 2, 3, 4)}
+        return out
+
     def generate_master_report(self) -> str:
-        """Generate master report HTML"""
-        config = self.config
-        benchmark_config = config.get_benchmark_config()
-        tech_config = config.get_technical_config()
-        
-        report_files = self.get_report_files()
-        portfolio_summary = self.get_portfolio_summary()
-        
-        css = get_base_css()
-        how_it_works = get_how_it_works("How This Report Works", [
-            ("Dashboard Home", "This is your central hub — every report generated by the system is linked here"),
-            ("Portfolio Summary", "Key metrics (total stocks, RS strength, RSI, P&amp;L) from the latest comprehensive dataset"),
-            ("Report Categories", "Reports are grouped into Datasets, Portfolio Analysis, Analytics &amp; Insights, and Filtered Views"),
-            ("Quick Actions", "Download CSV/Excel data or jump to configuration"),
-            ("Navigation", "Click any report link to open it; every sub-report links back here"),
+        from report_style import render_tabs, render_kpis, html_escape, get_sortable_table_js
+        ts = datetime.now().strftime('%B %d, %Y %H:%M')
+        cur = self.config.get_setting("report_settings.currency_symbol", "₹")
+        bench_cfg = self.config.get_benchmark_config()
+        acs = self._json("action_summary")
+        manifest = self._json("filter_manifest")
+        pulse = self._pulse()
+        ac_file = self._latest("action_center")
+
+        def ac_link(tab):
+            return f"{ac_file}?tab=ac:{tab}" if ac_file else None
+
+        # ---- Today's focus (Action Center summary) ----
+        focus_html = ""
+        if acs:
+            reg = acs.get('regime') or {}
+            rc = {'Bullish': '#3fb950', 'Bearish': '#f85149'}.get(reg.get('regime'), '#d29922')
+            focus_html = render_kpis([
+                ('🔥 Act now', acs['act_now']['count'], f"{acs['act_now']['weight']:.1f}% of capital", '#f85149', ac_link('act-now')),
+                ('🛑 Exit backlog', acs['exit']['count'], f"{acs['exit']['weight']:.1f}% of capital", '#f0883e', ac_link('exit')),
+                ('🛡 Protect', acs['protect']['count'], f"{acs['protect']['weight']:.1f}% of capital", '#d29922', ac_link('protect')),
+                ('🎯 Opportunities', acs['opportunity']['count'], f"{acs['opportunity']['weight']:.1f}% of capital", '#3fb950', ac_link('opportunity')),
+                (f"{bench_cfg.rs_benchmark_name} regime", reg.get('regime', '—'),
+                 (f"{'above' if reg.get('above30') else 'below'} 30W SMA • 13W {reg.get('r13', 0):+.1f}%") if reg else '', rc),
+            ])
+            top = acs['act_now'].get('top', [])
+            if top and ac_file:
+                chips = ' '.join(f"<a class='ui-chip' style='--c:#f85149;text-decoration:none' href='{ac_file}?s={html_escape(t)}'>{html_escape(t)}</a>" for t in top)
+                focus_html += f"<div class='topnames'><span class='lbl'>Act-now names</span> {chips}</div>"
+
+        pulse_html = ""
+        if pulse:
+            sw = pulse.get('stage_w', {})
+            sig = pulse.get('signals', {})
+            pl = pulse.get('pl')
+            pulse_html = render_kpis([
+                ('Holdings', pulse['n'], f"{cur}{pulse['mv']/1e5:,.1f} L market value" if pulse.get('mv') else '', '#58a6ff'),
+                ('Unrealized P&L', f"{cur}{pl/1e5:,.1f} L" if pl is not None else '—', 'sum over holdings', '#3fb950' if (pl or 0) >= 0 else '#f85149'),
+                ('Health score', f"{pulse.get('score', 0):.0f}", 'capital-weighted composite', '#a371f7'),
+                ('Capital Stage 2 / 4', f"{sw.get(2, 0):.0f}% / {sw.get(4, 0):.0f}%", 'uptrend vs downtrend', '#d29922'),
+                ('Signals', f"{sig.get('Strong Buy', 0) + sig.get('Buy', 0)} / {sig.get('Sell', 0) + sig.get('Strong Sell', 0)}", 'buy / sell', '#8b949e'),
+            ])
+
+        # ---- Perspective tabs ----
+        def cards(tab):
+            items = []
+            for prefix, t, icon, name, desc in self.REPORT_CATALOG:
+                if t != tab:
+                    continue
+                f = self._latest(prefix)
+                if not f:
+                    continue
+                items.append(f"<a class='rcard' href='{f}'><div class='rt'>{icon} {html_escape(name)}</div>"
+                             f"<div class='rd'>{html_escape(desc)}</div></a>")
+            return f"<div class='rgrid'>{''.join(items)}</div>" if items else "<p style='color:#8b949e'>No reports.</p>"
+
+        # Screens grouped by category from the filter manifest (fallback: file listing)
+        screens = ""
+        filters = [f for f in manifest.get('filters', []) if f.get('file') and os.path.exists(os.path.join(self.reports_dir, f['file']))]
+        if filters:
+            cats = manifest.get('categories') or sorted({f['category'] for f in filters})
+            blocks = []
+            for cat in cats:
+                fs = sorted([f for f in filters if f['category'] == cat], key=lambda f: (f['polarity'] != 'bearish', -f['count']))
+                if not fs:
+                    continue
+                links = ''.join(
+                    f"<a class='ui-chip' style='--c:{self.POLARITY_COLOR.get(f['polarity'], '#58a6ff')};text-decoration:none' "
+                    f"href='{f['file']}' title='{html_escape(f.get('description', ''))}'>{html_escape(f['name'])}"
+                    f"<span class='cnt'>{f['count']}</span></a>" for f in fs)
+                blocks.append(f"<div class='scat'><div class='sh'>{html_escape(cat)}</div><div class='sl'>{links}</div></div>")
+            screens = ("<p class='legend'><span style='color:#f85149'>●</span> bearish / risk &nbsp; "
+                       "<span style='color:#3fb950'>●</span> bullish / opportunity &nbsp; <span style='color:#58a6ff'>●</span> neutral "
+                       "&nbsp;— count = holdings matching</p>" + ''.join(blocks))
+        else:
+            files = self.get_report_files().get('filtered_reports', [])
+            screens = ''.join(f"<a class='ui-chip' style='text-decoration:none' href='{f}'>{html_escape(self.format_filter_name(f))}</a> " for f in files)
+
+        data_items = []
+        for f in self.get_report_files().get('comprehensive_datasets', [])[:2]:
+            data_items.append(f"<a class='rcard' href='{f}'><div class='rt'>{'📈' if f.endswith('xlsx') else '📄'} {html_escape(f)}</div>"
+                              f"<div class='rd'>Full comprehensive dataset (all metrics per holding)</div></a>")
+        docs = cards('docs') + (f"<div class='rgrid' style='margin-top:10px'>{''.join(data_items)}</div>" if data_items else "")
+        cfg_html = (f"<div class='cfg'>Benchmark <b>{html_escape(bench_cfg.rs_benchmark_name)}</b> ({html_escape(bench_cfg.rs_benchmark_index)}) &bull; "
+                    f"RS period {bench_cfg.rs_calculation_period}d &bull; RRG window "
+                    f"{self.config.get_setting('rrg_settings.window_weeks', 14)}W &bull; config.json</div>")
+
+        tabs = render_tabs('home', [
+            ('🎯 Act', cards('act'), None, '#f85149'),
+            ('🧭 Trend & Rotation', cards('trend'), None, '#58a6ff'),
+            ('🛡 Risk', cards('risk'), None, '#d29922'),
+            ('📈 Performance', cards('perf'), None, '#3fb950'),
+            ('🔍 Screens', screens, len(filters) if filters else None, '#a371f7'),
+            ('📚 Data & Docs', docs + cfg_html, None, '#8b949e'),
         ])
-        
-        html_content = f"""
-<!DOCTYPE html>
+
+        return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Portfolio Analysis Dashboard - {datetime.now().strftime('%B %d, %Y')}</title>
-    <style>
-    {css}
-    .summary-card {{ transition: transform 0.2s ease; }}
-    .summary-card:hover {{ transform: translateY(-3px); }}
-    .config-info .config-row {{ margin:5px 0; }}
-    .drag-analysis-highlight {{ border-color:#f0883e !important; animation:pulse 2.5s infinite; }}
-    .optimization-highlight {{ border-color:#3fb950 !important; animation:pulse 2.5s infinite; }}
-    .documentation-highlight {{ border-color:#a371f7 !important; animation:pulse 2.5s infinite; }}
-    </style>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Portfolio Dashboard - {ts}</title>
+<style>{get_base_css()}
+  h1 {{ margin-top:10px; }}
+  .rgrid {{ display:grid; grid-template-columns:repeat(auto-fill,minmax(260px,1fr)); gap:10px; }}
+  .rcard {{ display:block; background:#161b22; border:1px solid #30363d; border-radius:10px; padding:12px 14px; text-decoration:none; transition:all .15s; }}
+  .rcard:hover {{ border-color:#58a6ff; transform:translateY(-1px); }}
+  .rcard .rt {{ color:#e6edf3; font-weight:700; }}
+  .rcard .rd {{ color:#8b949e; font-size:0.85em; margin-top:2px; }}
+  .scat {{ display:flex; gap:12px; padding:8px 0; border-bottom:1px solid #21262d; align-items:flex-start; }}
+  .scat .sh {{ color:#8b949e; font-size:0.78em; text-transform:uppercase; letter-spacing:.05em; min-width:150px; padding-top:5px; }}
+  .scat .sl {{ display:flex; flex-wrap:wrap; gap:6px; }}
+  .legend {{ color:#8b949e; font-size:0.85em; }}
+  .topnames {{ margin:-4px 0 12px; display:flex; flex-wrap:wrap; gap:6px; align-items:center; }}
+  .topnames .lbl {{ color:#8b949e; font-size:0.75em; text-transform:uppercase; letter-spacing:.05em; margin-right:4px; }}
+  .cfg {{ color:#8b949e; font-size:0.85em; margin-top:12px; }}
+  .sec-title {{ color:#8b949e; font-size:0.8em; text-transform:uppercase; letter-spacing:.06em; margin:14px 0 0; }}
+</style>
+<script>{get_sortable_table_js()}</script>
 </head>
 <body>
-    <div class="container">
-        <h1>&#128202; Portfolio Analysis Dashboard</h1>
-        <p class="subtitle">Comprehensive Analysis Hub &mdash; {datetime.now().strftime('%B %d, %Y')}</p>
-
-        {how_it_works}
-        
-        <div class="section">
-            <div class="config-info">
-                <strong><span class="config-label">&#127919; Analysis Configuration</span></strong><br>
-                <div class="config-row"><span class="config-label">Primary Benchmark:</span> {benchmark_config.benchmark_name} ({benchmark_config.primary_benchmark})</div>
-                <div class="config-row"><span class="config-label">RS Benchmark:</span> {benchmark_config.rs_benchmark_name} ({benchmark_config.rs_benchmark_index})</div>
-                <div class="config-row"><span class="config-label">RS Period:</span> {benchmark_config.rs_calculation_period} days ({benchmark_config.rs_calculation_period//21} months) | <span class="config-label">Smoothing:</span> {benchmark_config.rs_smoothing_period} days</div>
-                <div class="config-row"><span class="config-label">Data Retention:</span> {config.get_setting('system_settings.data_retention_years')} years | <span class="config-label">RSI:</span> {tech_config.rsi_period} period (Oversold: {tech_config.rsi_oversold} / Overbought: {tech_config.rsi_overbought})</div>
-            </div>
-            
-            <div class="quick-actions">
-                <a href="comprehensive_dataset_{self.today}.csv" class="action-btn">&#128202; Download CSV Data</a>
-                <a href="comprehensive_dataset_{self.today}.xlsx" class="action-btn">&#128200; Download Excel Data</a>
-                <a href="../config.json" class="action-btn">&#9881; View Configuration</a>
-            </div>
-        </div>
-"""
-
-        # Portfolio Summary Section
-        if portfolio_summary:
-            html_content += f"""
-        <div class="section">
-            <h2>&#128200; Portfolio Summary</h2>
-            <div class="summary-grid">
-                <div class="card">
-                    <div class="label">Total Stocks</div>
-                    <div class="value">{portfolio_summary.get('total_stocks', 'N/A')}</div>
-                </div>
-                <div class="card">
-                    <div class="label">Strong RS (Outperforming)</div>
-                    <div class="value {'positive' if portfolio_summary.get('strong_rs_count', 0) > portfolio_summary.get('weak_rs_count', 0) else 'negative'}">{portfolio_summary.get('strong_rs_count', 'N/A')}</div>
-                </div>
-                <div class="card">
-                    <div class="label">Weak RS (Underperforming)</div>
-                    <div class="value {'negative' if portfolio_summary.get('weak_rs_count', 0) > 0 else 'neutral'}">{portfolio_summary.get('weak_rs_count', 0)}</div>
-                </div>
-                <div class="card">
-                    <div class="label">Average RS</div>
-                    <div class="value {'positive' if portfolio_summary.get('avg_rs', 0) > 0 else 'negative'}">{portfolio_summary.get('avg_rs', 0):.2f}</div>
-                </div>
-                <div class="card">
-                    <div class="label">Average RSI</div>
-                    <div class="value {'positive' if portfolio_summary.get('avg_rsi', 50) > 50 else 'negative'}">{portfolio_summary.get('avg_rsi', 0):.1f}</div>
-                </div>
-                <div class="card">
-                    <div class="label">Total P&amp;L</div>
-                    <div class="value {'positive' if portfolio_summary.get('total_profit_loss', 0) > 0 else 'negative'}">&#8377;{portfolio_summary.get('total_profit_loss', 0):,.0f}</div>
-                </div>
-                <div class="card">
-                    <div class="label">Profitable Stocks</div>
-                    <div class="value {'positive' if portfolio_summary.get('profitable_count', 0) > portfolio_summary.get('total_stocks', 1) / 2 else 'negative'}">{portfolio_summary.get('profitable_count', 'N/A')}</div>
-                </div>
-            </div>
-        </div>
-"""
-
-        # Comprehensive Datasets Section
-        if report_files["comprehensive_datasets"]:
-            html_content += """
-        <div class="section">
-            <h2>📊 Comprehensive Datasets</h2>
-            <div class="reports-grid">
-"""
-            for dataset in report_files["comprehensive_datasets"]:
-                file_type = "📈 Excel" if dataset.endswith('.xlsx') else "📊 CSV"
-                html_content += f"""
-                <a href="{dataset}" class="report-link dataset-link">
-                    {file_type} Dataset - {dataset.replace('comprehensive_dataset_', '').replace(f'_{self.today}', '').replace('.csv', '').replace('.xlsx', '')}
-                </a>
-"""
-            html_content += """
-            </div>
-        </div>
-"""
-
-        # Portfolio Reports Section
-        if report_files["portfolio_reports"]:
-            html_content += """
-        <div class="section">
-            <h2>📋 Portfolio Reports</h2>
-            <div class="reports-grid">
-"""
-            # Sort portfolio reports to prioritize special reports
-            sorted_reports = sorted(report_files["portfolio_reports"], 
-                                  key=lambda x: (0 if "documentation" in x else 1 if "drag_analysis" in x else 2 if "optimization" in x else 3, x))
-            
-            for report in sorted_reports:
-                if "reports_documentation" in report:
-                    report_name = "📚 Complete Documentation & Analysis Guide"
-                    extra_class = " documentation-highlight"
-                    description = " - Comprehensive guide explaining all reports and methodologies"
-                elif "portfolio_drag_analysis" in report:
-                    report_name = "🎯 Portfolio Drag Analysis (Interactive)"
-                    extra_class = " drag-analysis-highlight"
-                    description = " - Identify which stocks are dragging down your portfolio"
-                elif "portfolio_optimization" in report:
-                    report_name = "🚀 Portfolio Optimization & Risk Management"
-                    extra_class = " optimization-highlight"
-                    description = " - Maximize returns while minimizing drawdowns"
-                else:
-                    report_name = self.format_filter_name(report.replace("portfolio_report_", "Portfolio Report "))
-                    extra_class = ""
-                    description = ""
-                
-                html_content += f"""
-                <a href="{report}" class="report-link portfolio-link{extra_class}">
-                    📋 {report_name}{description}
-                </a>
-"""
-            html_content += """
-            </div>
-        </div>
-"""
-
-        # Analytics Reports Section (NEW - Health, Alerts, Performance Trend)
-        if report_files.get("analytics_reports"):
-            html_content += """
-        <div class="section">
-            <h2>🧠 Analytics & Insights</h2>
-            <p style="color:#8b949e;margin-bottom:15px;">Advanced portfolio scoring, alerts, health diagnostics and performance tracking.</p>
-            <div class="reports-grid">
-"""
-            for report in report_files["analytics_reports"]:
-                if "portfolio_health" in report:
-                    icon = "🏥"
-                    name = "Portfolio Health Dashboard"
-                    desc = " — Traffic-light diagnostics, concentration risk, momentum health"
-                elif "alert_conditions" in report:
-                    icon = "🚨"
-                    name = "Alert Conditions Report"
-                    desc = " — RSI extremes, MA crossovers, volume spikes, risk deterioration"
-                elif "performance_trend" in report:
-                    icon = "📈"
-                    name = "Performance Trend Tracker"
-                    desc = " — P&L trajectory, composite score evolution, signal history"
-                elif "minervini_stage_analysis" in report:
-                    icon = "📊"
-                    name = "Minervini Stage Analysis"
-                    desc = " — 4-stage classification, 8-point Trend Template, buy/sell zones"
-                elif "performance_bar_chart" in report:
-                    icon = "📊"
-                    name = "Performance Bar Chart"
-                    desc = " — Horizontal period returns (1W, 1M, 3M, 6M, 1Y) for every stock"
-                elif "signal_backtest" in report:
-                    icon = "🧪"
-                    name = "Signal Backtest & Hit-Rate"
-                    desc = " — Historical win rate, average return & expectancy per entry setup"
-                elif "sector_rotation" in report:
-                    icon = "🔄"
-                    name = "Sector Rotation Analysis"
-                    desc = " — Sector leaderboard by RS and Minervini stage distribution"
-                elif "rebalance_suggestions" in report:
-                    icon = "⚖️"
-                    name = "Rebalance Suggestions"
-                    desc = " — Concrete trim / add / exit deltas with target allocations"
-                elif "momentum_rotation" in report:
-                    icon = "🧭"
-                    name = "Momentum Rotation Map"
-                    desc = " — RRG-style quadrants: leading, weakening, improving, lagging"
-                elif "rrg_analysis" in report:
-                    icon = "🔄"
-                    name = "Relative Rotation Graph"
-                    desc = " — Weekly JdK RS-Ratio/RS-Momentum vs NIFTY 500 with 3/6-week tails"
-                else:
-                    icon = "📊"
-                    name = report.replace(f"_{self.today}", "").replace(".html", "").replace("_", " ").title()
-                    desc = ""
-                html_content += f"""
-                <a href="{report}" class="report-link portfolio-link" style="border-left:4px solid #ff9800;">
-                    {icon} {name}{desc}
-                </a>
-"""
-            html_content += """
-            </div>
-        </div>
-"""
-
-        # Filtered Reports Section
-        if report_files["filtered_reports"]:
-            html_content += """
-        <div class="section">
-            <h2>🔍 Interactive Filter Reports</h2>
-            <div class="reports-grid">
-"""
-            for report in report_files["filtered_reports"]:
-                filter_name = self.format_filter_name(report)
-                icon = "📈" if "Strong" in filter_name else "📉" if "Weak" in filter_name else "🔍"
-                count = self._get_filtered_count(report)
-                badge = f' <span style="background:#30363d;color:#58a6ff;padding:2px 8px;border-radius:10px;font-size:0.8em;margin-left:6px;">{count}</span>' if count is not None else ''
-                safe_name = html.escape(filter_name)
-                html_content += f"""
-                <a href="{report}" class="report-link">
-                    {icon} {safe_name}{badge}
-                </a>
-"""
-            html_content += """
-            </div>
-        </div>
-"""
-
-        # Other Reports Section
-        if report_files["other_reports"]:
-            html_content += """
-        <div class="section">
-            <h2>📄 Additional Reports</h2>
-            <div class="reports-grid">
-"""
-            for report in report_files["other_reports"]:
-                report_name = report.replace(f"_{self.today}", "").replace(".html", "").replace("_", " ").title()
-                html_content += f"""
-                <a href="{report}" class="report-link">
-                    📄 {report_name}
-                </a>
-"""
-            html_content += """
-            </div>
-        </div>
-"""
-
-        # Footer
-        html_content += f"""
-        <div class="footer">
-            Generated on {datetime.now().strftime('%B %d, %Y at %I:%M %p')} &bull; Portfolio Analysis System v2.0
-        </div>
-    </div>
+<div class="container">
+<h1>📊 Portfolio Dashboard</h1>
+<p class="subtitle">{ts} &bull; benchmark {html_escape(bench_cfg.rs_benchmark_name)}</p>
+<div class="sec-title">Today's focus</div>
+{focus_html or "<p style='color:#8b949e'>Action Center not generated yet.</p>"}
+<div class="sec-title">Portfolio pulse</div>
+{pulse_html}
+{tabs}
+<div class="footer">Generated {ts} &bull; click any symbol anywhere to open it in the Action Center</div>
+</div>
 </body>
-</html>
-"""
+</html>"""
 
-        return html_content
-    
     def save_master_report(self) -> str:
         """Save master report to file"""
         html_content = self.generate_master_report()

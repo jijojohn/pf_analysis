@@ -111,6 +111,41 @@ def get_base_css() -> str:
     @keyframes pulse { 0%,100%{box-shadow:0 0 15px rgba(88,166,255,0.2);} 50%{box-shadow:0 0 25px rgba(88,166,255,0.4);} }
     .highlight { animation:pulse 2.5s infinite; border-color:#58a6ff !important; }
 
+
+    /* ── Modern UI: tabs, chips, filter bar, tags ── */
+    .ui-tabs { display:flex; flex-wrap:wrap; gap:6px; margin:10px 0 12px; border-bottom:1px solid #30363d; padding-bottom:8px; }
+    .ui-tab { --c:#58a6ff; background:transparent; color:#8b949e; border:1px solid transparent; border-radius:8px 8px 0 0;
+              padding:7px 14px; font-size:0.9em; cursor:pointer; font-weight:600; transition:all .15s; }
+    .ui-tab:hover { color:#e6edf3; background:#161b22; }
+    .ui-tab.active { color:#e6edf3; background:#161b22; border-color:#30363d; border-bottom:2px solid var(--c); }
+    .ui-tab .cnt, .ui-chip .cnt { background:#30363d; color:#c9d1d9; border-radius:999px; padding:0 7px; margin-left:6px; font-size:0.8em; }
+    .ui-panel { display:none; } .ui-panel.active { display:block; animation:fadeIn .15s ease; }
+    @keyframes fadeIn { from{opacity:.4} to{opacity:1} }
+    .ui-filter { position:sticky; top:42px; z-index:60; display:flex; flex-wrap:wrap; gap:8px 18px; align-items:center;
+                 background:rgba(13,17,23,0.93); backdrop-filter:blur(8px); border:1px solid #30363d; border-radius:12px;
+                 padding:8px 12px; margin:10px 0; }
+    .ui-filter .grp { display:flex; flex-wrap:wrap; gap:5px; align-items:center; }
+    .ui-filter .lbl { color:#8b949e; font-size:0.72em; text-transform:uppercase; letter-spacing:.06em; margin-right:2px; }
+    .ui-chip { --c:#58a6ff; background:#161b22; color:#8b949e; border:1px solid #30363d; border-radius:999px;
+               padding:3px 11px; font-size:0.82em; cursor:pointer; transition:all .15s; }
+    .ui-chip:hover { border-color:var(--c); color:#e6edf3; }
+    .ui-chip.active { background:color-mix(in srgb, var(--c) 18%, #161b22); border-color:var(--c); color:#e6edf3; }
+    .ui-search { background:#0d1117; color:#e6edf3; border:1px solid #30363d; border-radius:999px; padding:4px 12px; min-width:170px; font-size:0.85em; }
+    .ui-search:focus { outline:none; border-color:#58a6ff; }
+    .ui-count { color:#8b949e; font-size:0.8em; }
+    .tag { display:inline-block; border-radius:999px; padding:0 8px; margin:1px 2px; font-size:0.78em; font-weight:600;
+           border:1px solid color-mix(in srgb, var(--c,#8b949e) 55%, transparent); color:var(--c,#8b949e);
+           background:color-mix(in srgb, var(--c,#8b949e) 12%, transparent); white-space:nowrap; }
+    .kpi-row { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; margin:12px 0; }
+    .kpi { background:#161b22; border:1px solid #30363d; border-left:4px solid var(--c,#58a6ff); border-radius:10px; padding:10px 12px; text-decoration:none; display:block; }
+    a.kpi:hover { border-color:var(--c,#58a6ff); transform:translateY(-1px); }
+    .kpi .k-label { color:#8b949e; font-size:0.75em; text-transform:uppercase; letter-spacing:.05em; }
+    .kpi .k-value { color:var(--c,#e6edf3); font-size:1.5em; font-weight:700; line-height:1.2; }
+    .kpi .k-sub { color:#8b949e; font-size:0.78em; }
+    a.sym { color:#e6edf3; text-decoration:none; border-bottom:1px dotted #484f58; }
+    a.sym:hover { color:#58a6ff; border-bottom-color:#58a6ff; }
+    details.compact > summary { cursor:pointer; color:#58a6ff; font-weight:600; padding:6px 0; }
+
     /* ── Responsive ── */
     @media (max-width:768px) {
         .container { padding:10px 12px; }
@@ -162,6 +197,48 @@ def get_sortable_table_js() -> str:
         });
         rows.forEach(r => tbody.appendChild(r));
     }
+
+    /* ── Tabs: buttons [data-tab-group][data-tab], panels [data-tab-panel="group:tab"] ── */
+    function uiTab(group, tab) {
+        document.querySelectorAll('[data-tab-group="'+group+'"]').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+        document.querySelectorAll('[data-tab-panel^="'+group+':"]').forEach(p => p.classList.toggle('active', p.dataset.tabPanel === group+':'+tab));
+        if (window.Plotly) document.querySelectorAll('[data-tab-panel="'+group+':'+tab+'"] .js-plotly-plot').forEach(g => Plotly.Plots.resize(g));
+    }
+    /* ── Chip filters: rows carry data-tags="a b c"; chips [data-filter-for][data-group][data-tag].
+          OR within a group, AND across groups; search box [data-search-for] matches row text. ── */
+    function uiFilter(target) {
+        const root = document.getElementById(target); if (!root) return;
+        const groups = {};
+        document.querySelectorAll('.ui-chip[data-filter-for="'+target+'"].active[data-tag]').forEach(c => {
+            (groups[c.dataset.group] = groups[c.dataset.group] || []).push(c.dataset.tag);
+        });
+        const sb = document.querySelector('[data-search-for="'+target+'"]');
+        const qs = sb ? sb.value.split(',').map(x => x.trim().toUpperCase()).filter(Boolean) : [];
+        let shown = 0;
+        root.querySelectorAll('tbody tr, .ui-item').forEach(tr => {
+            const tags = (' ' + (tr.dataset.tags || '') + ' ');
+            let ok = Object.values(groups).every(list => list.some(t => tags.includes(' '+t+' ')));
+            if (ok && qs.length) { const txt = (tr.dataset.sym || tr.textContent).toUpperCase(); ok = qs.some(q => txt.includes(q)); }
+            tr.style.display = ok ? '' : 'none'; if (ok) shown++;
+        });
+        const cnt = document.querySelector('[data-count-for="'+target+'"]'); if (cnt) cnt.textContent = shown + ' shown';
+        document.querySelectorAll('.ui-chip[data-filter-for="'+target+'"][data-all]').forEach(a => {
+            const g = a.dataset.group; a.classList.toggle('active', !groups[g]);
+        });
+    }
+    function uiChip(btn) {
+        const t = btn.dataset.filterFor, g = btn.dataset.group;
+        if (btn.hasAttribute('data-all')) {
+            document.querySelectorAll('.ui-chip[data-filter-for="'+t+'"][data-group="'+g+'"][data-tag]').forEach(c => c.classList.remove('active'));
+        } else { btn.classList.toggle('active'); }
+        uiFilter(t);
+    }
+    document.addEventListener('DOMContentLoaded', () => {
+        const q = new URLSearchParams(location.search).get('s');
+        document.querySelectorAll('[data-search-for]').forEach(sb => { if (q) sb.value = q; uiFilter(sb.dataset.searchFor); });
+        const tab = new URLSearchParams(location.search).get('tab');
+        if (tab && tab.includes(':')) { const [g, t] = tab.split(':'); uiTab(g, t); }
+    });
 """
 
 
@@ -243,7 +320,8 @@ def html_escape(value) -> str:
     return _html.escape(str(value), quote=True)
 
 
-def render_table(columns, rows, sortable: bool = True, sort_hint: bool = True) -> str:
+def render_table(columns, rows, sortable: bool = True, sort_hint: bool = True,
+                 table_id: str = None, row_attrs=None) -> str:
     """Render a sortable, frozen-header HTML table from data.
 
     Centralizes table generation that was previously duplicated (and
@@ -261,6 +339,9 @@ def render_table(columns, rows, sortable: bool = True, sort_hint: bool = True) -
                 'align' : optional text alignment ('left'/'center'/'right').
         sortable: If True, headers get the onclick sort handler.
         sort_hint: If True, prepend a "Click any column header to sort" hint.
+        table_id: Optional id for the wrapper (target for ``render_filter_bar``).
+        row_attrs: Optional list (parallel to ``rows``) of dicts of extra <tr>
+            attributes, e.g. ``{'data-tags': 'stage4 exit', 'data-sym': 'BEL'}``.
 
     Returns:
         HTML string containing an optional hint plus a ``.table-wrapper`` table.
@@ -274,7 +355,7 @@ def render_table(columns, rows, sortable: bool = True, sort_hint: bool = True) -
 
     # Body (build as list then join — avoids string concatenation in loops)
     body_parts = []
-    for row in rows:
+    for ri, row in enumerate(rows):
         cell_parts = []
         for cell in row:
             if isinstance(cell, dict):
@@ -290,15 +371,105 @@ def render_table(columns, rows, sortable: bool = True, sort_hint: bool = True) -
                 cell_parts.append(f'<td{attrs}>{content}</td>')
             else:
                 cell_parts.append(f'<td>{html_escape(cell)}</td>')
-        body_parts.append('<tr>' + ''.join(cell_parts) + '</tr>')
+        tr_attr = ''
+        if row_attrs and ri < len(row_attrs) and row_attrs[ri]:
+            tr_attr = ''.join(f' {k}="{html_escape(v)}"' for k, v in row_attrs[ri].items())
+        body_parts.append(f'<tr{tr_attr}>' + ''.join(cell_parts) + '</tr>')
     body_html = '<tbody>' + ''.join(body_parts) + '</tbody>'
 
     hint = '<p class="sort-hint">Click any column header to sort</p>' if (sortable and sort_hint) else ''
     return f"""{hint}
-<div class="table-wrapper">
+<div class="table-wrapper"{f' id="{table_id}"' if table_id else ''}>
 <table>
 {header_html}
 {body_html}
 </table>
 </div>"""
 
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Modern UI helpers (tabs, chip filters, tags, KPIs, cross-links)
+# ──────────────────────────────────────────────────────────────────────
+def _slug(text) -> str:
+    import re as _re
+    return _re.sub(r'[^a-z0-9]+', '-', str(text).lower()).strip('-') or 'x'
+
+
+def render_tabs(group: str, tabs, default: int = 0) -> str:
+    """Render tab buttons + panels. ``tabs`` = list of (label, html[, count[, color]])."""
+    btns, panels = [], []
+    for i, t in enumerate(tabs):
+        label, body = t[0], t[1]
+        count = t[2] if len(t) > 2 else None
+        color = t[3] if len(t) > 3 else '#58a6ff'
+        key = _slug(label)
+        act = ' active' if i == default else ''
+        cnt = f"<span class='cnt'>{count}</span>" if count is not None else ''
+        btns.append(f"<button class='ui-tab{act}' style='--c:{color}' data-tab-group='{group}' data-tab='{key}' "
+                    f"onclick=\"uiTab('{group}','{key}')\">{label}{cnt}</button>")
+        panels.append(f"<div class='ui-panel{act}' data-tab-panel='{group}:{key}'>{body}</div>")
+    return f"<div class='ui-tabs'>{''.join(btns)}</div>{''.join(panels)}"
+
+
+def render_filter_bar(target_id: str, groups, search: bool = True, placeholder: str = 'Symbols e.g. BSE, BEL') -> str:
+    """Chip filter bar for a table/list rendered with ``row_attrs={'data-tags': ...}``.
+
+    ``groups`` = list of (group_label, [(tag, label, count, color), ...]).
+    OR within a group, AND across groups. Each group gets an 'All' reset chip.
+    """
+    parts = []
+    for glabel, chips in groups:
+        g = _slug(glabel)
+        html = (f"<span class='lbl'>{html_escape(glabel)}</span>"
+                f"<button class='ui-chip active' data-all data-filter-for='{target_id}' data-group='{g}' "
+                f"onclick='uiChip(this)'>All</button>")
+        for chip in chips:
+            tag, label = chip[0], chip[1]
+            count = chip[2] if len(chip) > 2 else None
+            color = chip[3] if len(chip) > 3 else '#58a6ff'
+            cnt = f"<span class='cnt'>{count}</span>" if count is not None else ''
+            html += (f"<button class='ui-chip' style='--c:{color}' data-filter-for='{target_id}' data-group='{g}' "
+                     f"data-tag='{html_escape(tag)}' onclick='uiChip(this)'>{label}{cnt}</button>")
+        parts.append(f"<div class='grp'>{html}</div>")
+    if search:
+        parts.append(f"<div class='grp'><input class='ui-search' type='search' data-search-for='{target_id}' "
+                     f"placeholder='{html_escape(placeholder)}' oninput=\"uiFilter('{target_id}')\">"
+                     f"<span class='ui-count' data-count-for='{target_id}'></span></div>")
+    return f"<div class='ui-filter'>{''.join(parts)}</div>"
+
+
+def tag_pill(text, color: str = '#8b949e', title: str = '') -> str:
+    t = f" title='{html_escape(title)}'" if title else ''
+    return f"<span class='tag' style='--c:{color}'{t}>{html_escape(text)}</span>"
+
+
+def render_kpis(items) -> str:
+    """``items`` = list of (label, value, sub, color[, href])."""
+    out = []
+    for it in items:
+        label, value, sub, color = it[0], it[1], it[2], it[3]
+        href = it[4] if len(it) > 4 else None
+        inner = (f"<div class='k-label'>{html_escape(label)}</div><div class='k-value'>{value}</div>"
+                 f"<div class='k-sub'>{sub}</div>")
+        out.append(f"<a class='kpi' style='--c:{color}' href='{href}'>{inner}</a>" if href
+                   else f"<div class='kpi' style='--c:{color}'>{inner}</div>")
+    return f"<div class='kpi-row'>{''.join(out)}</div>"
+
+
+def base_symbol(symbol) -> str:
+    s = str(symbol).upper()
+    for suf in ('.NS', '.BO'):
+        if s.endswith(suf):
+            return s[:-len(suf)]
+    return s
+
+
+def action_center_file() -> str:
+    return f"action_center_{date.today().strftime('%Y%m%d')}.html"
+
+
+def symbol_link(symbol) -> str:
+    """Bold symbol linking to its row in the Action Center (cross-report drill-down)."""
+    b = base_symbol(symbol)
+    return f"<a class='sym' href='{action_center_file()}?s={html_escape(b)}' title='Open {html_escape(b)} in Action Center'><b>{html_escape(b)}</b></a>"

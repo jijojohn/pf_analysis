@@ -32,10 +32,13 @@ class SignalEngine:
         self.config = get_config()
         sig_cfg = self.config.get_setting("signal_settings", {})
         # Thresholds (configurable)
-        self.strong_buy_score = sig_cfg.get("strong_buy_score", 75)
-        self.buy_score = sig_cfg.get("buy_score", 60)
-        self.sell_score = sig_cfg.get("sell_score", 40)
-        self.strong_sell_score = sig_cfg.get("strong_sell_score", 25)
+        # Accept both key styles (config.json uses *_threshold; older code used *_score).
+        def _cfg(name, default):
+            return sig_cfg.get(f"{name}_threshold", sig_cfg.get(f"{name}_score", default))
+        self.strong_buy_score = _cfg("strong_buy", 75)
+        self.buy_score = _cfg("buy", 60)
+        self.sell_score = _cfg("sell", 40)
+        self.strong_sell_score = _cfg("strong_sell", 25)
 
     # ------------------------------------------------------------------
     # Public API
@@ -122,11 +125,23 @@ class SignalEngine:
         if h52_chg < -30:
             bearish_factors.append(f"52wH {h52_chg:.0f}%")
 
+        # Forward-looking context: weekly RRG rotation and chandelier stop.
+        rrg_q = str(row.get('RRG_Quadrant', '') or '')
+        rrg_h = row.get('RRG_Heading_Label', '')
+        if rrg_q in ('Leading', 'Improving'):
+            bullish_factors.append(f"RRG {rrg_q} ({rrg_h})")
+        elif rrg_q == 'Lagging':
+            bearish_factors.append(f"RRG Lagging ({rrg_h})")
+        risk_to_stop = row.get('Risk_To_Stop_%')
+        stop_ok = True if risk_to_stop is None or pd.isna(risk_to_stop) else float(risk_to_stop) > 0
+        if not stop_ok:
+            bearish_factors.append("Below chandelier stop")
+
         # ---- Signal classification ----
         signal, confidence, reason = self._classify(
             score, bullish_factors, bearish_factors, rs, rsi, sharpe, sortino,
             above_wema21, above_wema30, above_dsma200, h52_chg,
-            stage=stage, tt_score=tt_score
+            stage=stage, tt_score=tt_score, stop_ok=stop_ok
         )
 
         # ---- Verdict (2-3 sentences) ----
@@ -144,17 +159,18 @@ class SignalEngine:
 
     def _classify(self, score, bull, bear, rs, rsi, sharpe, sortino,
                   above_w21, above_w30, above_d200, h52_chg,
-                  stage=1, tt_score=0) -> tuple:
+                  stage=1, tt_score=0, stop_ok=True) -> tuple:
         """Return (signal_label, confidence_stars, primary_reason)."""
 
-        # Strong Buy
-        if score >= self.strong_buy_score and rs > 0 and above_w21 and sharpe > 0.5:
+        # Strong Buy — only a confirmed Stage 2 uptrend that still holds its trailing stop
+        if (score >= self.strong_buy_score and stage == 2 and rs > 0 and above_w21
+                and sharpe > 0.5 and stop_ok):
             conf = 5 if (score >= 85 and rs > 5.0 and sortino > 1) else 4
             reason = f"Score {score:.0f}, strong across RS/trend/risk"
             return self.SIGNAL_STRONG_BUY, conf, reason
 
-        # Buy — require Stage 1/2 (not topping or declining)
-        if score >= self.buy_score and stage <= 2 and (rs > 0 or tt_score >= 4):
+        # Buy — require Stage 1/2 and price above the chandelier stop (never buy a breached stop)
+        if score >= self.buy_score and stage <= 2 and stop_ok and (rs > 0 or tt_score >= 4):
             conf = 4 if (rs > 3.0 and sharpe > 0.5) else 3
             reason = f"Score {score:.0f}, Stage {stage} TT {tt_score}/8"
             return self.SIGNAL_BUY, conf, reason

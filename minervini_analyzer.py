@@ -16,16 +16,36 @@ Trend Template (8 criteria for Stage 2 qualification):
   3. SMA200 trending up for ≥1 month (22 trading days)
   4. SMA50 > SMA150 and SMA50 > SMA200
   5. Price > SMA50
-  6. Price ≥25% above 52-week low
+  6. Price ≥30% above 52-week low
   7. Price within 25% of 52-week high
   8. RS > 0 (outperforming benchmark)
 """
 
+import os
 import pandas as pd
 import numpy as np
 from datetime import datetime
 from typing import Dict, List, Tuple, Optional
-from report_style import get_base_css, get_sortable_table_js, get_nav_bar, get_how_it_works
+from report_style import (
+    get_base_css, get_sortable_table_js, get_nav_bar, get_how_it_works,
+    render_tabs, render_filter_bar, render_table, render_kpis, tag_pill, symbol_link, base_symbol,
+)
+
+
+STAGE_META = {
+    1: {'name': 'Stage 1 — Basing',
+        'description': 'Consolidation phase. Price basing below/around a flattening SMA200.',
+        'action': 'Watch — wait for Stage 2 breakout'},
+    2: {'name': 'Stage 2 — Advancing',
+        'description': 'Uptrend confirmed. Bullish MA stack with strong trend template.',
+        'action': 'Buy / Add on pullbacks to SMA50'},
+    3: {'name': 'Stage 3 — Topping',
+        'description': 'Distribution phase. SMA200 flattening, price chopping around SMA50/150.',
+        'action': 'Take profits / Tighten stop-loss'},
+    4: {'name': 'Stage 4 — Declining',
+        'description': 'Downtrend confirmed. Price below a falling SMA200, avoid new positions.',
+        'action': 'Sell / Exit — do not hold'},
+}
 
 
 class MinerviniAnalyzer:
@@ -35,9 +55,11 @@ class MinerviniAnalyzer:
         """Initialize with optional config overrides."""
         self.config = config or {}
         # Configurable thresholds
-        self.min_above_52w_low = self.config.get('min_above_52w_low', 25)   # Criterion 6: ≥25% above 52w low
+        self.min_above_52w_low = self.config.get('min_above_52w_low', 30)   # Criterion 6: ≥30% above 52w low (Minervini)
         self.max_below_52w_high = self.config.get('max_below_52w_high', 25)  # Criterion 7: within 25% of 52w high
         self.sma200_trend_days = self.config.get('sma200_trend_days', 22)    # Criterion 3: ~1 month
+        # |SMA200 1-month % change| within this band = "flat" (Stage 1/3); below -band = falling (Stage 4)
+        self.sma200_flat_band = self.config.get('sma200_flat_band', 0.5)
 
     def evaluate_trend_template(self, row: pd.Series) -> Dict:
         """
@@ -56,35 +78,37 @@ class MinerviniAnalyzer:
         high_52w_chg = _safe(row, '52wHCh%', -100)
         low_52w_chg = _safe(row, '52wLCh%', 0)
         rs = _safe(row, 'RS', 0)
+        # Missing/zero MAs (insufficient history) must never pass MA-based criteria
+        mas_ok = min(sma50, sma150, sma200) > 0
 
         criteria = [
             {
                 'name': 'Price > SMA150 & SMA200',
-                'passed': cmp > sma150 and cmp > sma200,
+                'passed': mas_ok and cmp > sma150 and cmp > sma200,
                 'value': f'CMP={cmp:.1f}, SMA150={sma150:.1f}, SMA200={sma200:.1f}',
                 'description': 'Stock trading above both long-term moving averages'
             },
             {
                 'name': 'SMA150 > SMA200',
-                'passed': sma150 > sma200,
+                'passed': mas_ok and sma150 > sma200,
                 'value': f'SMA150={sma150:.1f}, SMA200={sma200:.1f}',
                 'description': 'Medium-term trend stronger than long-term'
             },
             {
                 'name': 'SMA200 trending up ≥1 month',
-                'passed': sma200_slope > 0,
+                'passed': mas_ok and sma200_slope > 0,
                 'value': f'Slope={sma200_slope:.2f}%',
                 'description': f'SMA200 rising over last {self.sma200_trend_days} trading days'
             },
             {
                 'name': 'SMA50 > SMA150 & SMA200',
-                'passed': sma50 > sma150 and sma50 > sma200,
+                'passed': mas_ok and sma50 > sma150 and sma50 > sma200,
                 'value': f'SMA50={sma50:.1f}, SMA150={sma150:.1f}, SMA200={sma200:.1f}',
                 'description': 'Short-term trend leading — bullish MA stack'
             },
             {
                 'name': 'Price > SMA50',
-                'passed': cmp > sma50,
+                'passed': mas_ok and cmp > sma50,
                 'value': f'CMP={cmp:.1f}, SMA50={sma50:.1f}',
                 'description': 'Stock above short-term moving average'
             },
@@ -96,7 +120,7 @@ class MinerviniAnalyzer:
             },
             {
                 'name': f'Price within {self.max_below_52w_high}% of 52w High',
-                'passed': abs(high_52w_chg) <= self.max_below_52w_high,
+                'passed': high_52w_chg >= -self.max_below_52w_high,
                 'value': f'{high_52w_chg:.1f}%',
                 'description': 'Near highs — not in deep correction'
             },
@@ -118,13 +142,28 @@ class MinerviniAnalyzer:
 
     def classify_stage(self, row: pd.Series) -> Dict:
         """
-        Classify a stock into one of 4 Minervini stages.
-        
+        Classify a stock into one of 4 Minervini/Weinstein stages.
+
+        Decision order (first match wins):
+          Stage 2 — bullish stack (SMA50 > SMA150 > SMA200), TT ≥6/8, price above
+                    SMA200 and SMA200 not falling.
+          Stage 4 — price below a *falling* SMA200 (slope < -flat band) AND below
+                    SMA50 (no short-term recovery).
+          Stage 3 — prior advance structure (SMA50 or SMA150 above SMA200),
+                    SMA200 not falling, and price has lost SMA50 or SMA200 has
+                    flattened (price chopping around SMA50/150).
+          Stage 1 — everything else: basing below/around a flattening SMA200,
+                    or rebounding above SMA50 while SMA200 is still declining.
+
+        The SMA200 "flat band" (default ±0.5% change over ~1 month) separates a
+        genuinely falling SMA200 from a flattening one.
+
         Returns dict with:
           - stage: int (1-4)
           - stage_name: str
           - description: str
           - action: str (recommended action)
+          - reason: str (short human-readable rule that fired)
           - tt_result: trend template evaluation dict
         """
         tt = self.evaluate_trend_template(row)
@@ -136,54 +175,43 @@ class MinerviniAnalyzer:
         sma200 = _safe(row, 'SMA200', 0)
         sma200_slope = _safe(row, 'SMA200_Slope', 0)
 
-        # --- Stage 2 (Advancing) ---
-        # Bullish MA stack + passes most Trend Template criteria
-        ma_stack_bullish = sma50 > sma150 > sma200
-        if tt_score >= 6 and ma_stack_bullish:
+        band = self.sma200_flat_band
+        falling = sma200_slope < -band
+        flat = abs(sma200_slope) <= band
+
+        def result(stage, reason):
+            meta = STAGE_META[stage]
             return {
-                'stage': 2,
-                'stage_name': 'Stage 2 — Advancing',
-                'description': 'Uptrend confirmed. Bullish MA stack with strong trend template.',
-                'action': 'Buy / Add on pullbacks to SMA50',
-                'tt_result': tt
+                'stage': stage,
+                'stage_name': meta['name'],
+                'description': meta['description'],
+                'action': meta['action'],
+                'reason': reason,
+                'tt_result': tt,
             }
 
-        # --- Stage 4 (Declining) ---
-        # Bearish MA stack OR price below all MAs with declining SMA200
-        ma_stack_bearish = sma50 < sma150 < sma200
-        price_below_all = cmp < sma50 and cmp < sma150 and cmp < sma200
-        if (ma_stack_bearish and price_below_all) or (price_below_all and sma200_slope < 0):
-            return {
-                'stage': 4,
-                'stage_name': 'Stage 4 — Declining',
-                'description': 'Downtrend confirmed. Bearish MA stack, avoid new positions.',
-                'action': 'Sell / Exit — do not hold',
-                'tt_result': tt
-            }
+        if min(cmp, sma50, sma150, sma200) <= 0:
+            return result(1, 'Insufficient data for moving averages')
+
+        # --- Stage 2 (Advancing) ---
+        ma_stack_bullish = sma50 > sma150 > sma200
+        if ma_stack_bullish and tt_score >= 6 and cmp > sma200 and not falling:
+            return result(2, f'Bullish MA stack, TT {tt_score}/8, SMA200 slope {sma200_slope:+.2f}%')
+
+        # --- Stage 4 (Declining) — price below a falling SMA200 ---
+        if cmp < sma200 and falling and cmp < sma50:
+            return result(4, f'Price below falling SMA200 (slope {sma200_slope:+.2f}%) and below SMA50')
 
         # --- Stage 3 (Topping/Distribution) ---
-        # Price dropped below SMA50, MAs starting to converge
-        price_below_sma50 = cmp < sma50
-        mas_converging = abs(sma50 - sma150) / sma150 < 0.03 if sma150 > 0 else False
-        was_advancing = sma150 > sma200  # Still has remnant bullish structure
-        if price_below_sma50 and (mas_converging or was_advancing) and not ma_stack_bearish:
-            return {
-                'stage': 3,
-                'stage_name': 'Stage 3 — Topping',
-                'description': 'Distribution phase. MAs converging, momentum fading.',
-                'action': 'Take profits / Tighten stop-loss',
-                'tt_result': tt
-            }
+        prior_advance = sma50 > sma200 or sma150 > sma200
+        if prior_advance and not falling and (cmp < sma50 or flat):
+            why = 'price lost SMA50' if cmp < sma50 else 'SMA200 flattening'
+            return result(3, f'Prior uptrend structure, {why} (slope {sma200_slope:+.2f}%)')
 
         # --- Stage 1 (Basing/Accumulation) ---
-        # Default: price near SMA200, MAs flattening, doesn't qualify for 2/3/4
-        return {
-            'stage': 1,
-            'stage_name': 'Stage 1 — Basing',
-            'description': 'Consolidation phase. Price near SMA200, MAs flattening.',
-            'action': 'Watch — wait for Stage 2 breakout',
-            'tt_result': tt
-        }
+        if falling:
+            return result(1, f'Rebounding above SMA50/SMA200 while SMA200 still declining ({sma200_slope:+.2f}%)')
+        return result(1, f'Basing around flat/turning SMA200 (slope {sma200_slope:+.2f}%)')
 
     def analyze_dataset(self, dataset: pd.DataFrame) -> pd.DataFrame:
         """
@@ -232,7 +260,7 @@ class MinerviniAnalyzer:
     def generate_report(self, dataset: pd.DataFrame, timestamp: str = None) -> str:
         """
         Generate the Minervini Stage Analysis HTML report.
-        
+
         Returns the output file path.
         """
         if timestamp is None:
@@ -244,325 +272,226 @@ class MinerviniAnalyzer:
         if 'Stage' not in dataset.columns:
             dataset = self.analyze_dataset(dataset)
 
-        total = len(dataset)
-        stage_counts = {s: (dataset['Stage'] == s).sum() for s in [1, 2, 3, 4]}
-        stage_pcts = {s: (c / total * 100) if total > 0 else 0 for s, c in stage_counts.items()}
-
-        # Stage 2 stocks sorted by TT_Score
-        stage2_df = dataset[dataset['Stage'] == 2].sort_values('TT_Score', ascending=False)
-        # Full TT pass (7+/8)
-        full_tt_df = dataset[dataset['TT_Score'] >= 7].sort_values('TT_Score', ascending=False)
-        # Exit candidates (Stage 3 & 4)
-        exit_df = dataset[dataset['Stage'].isin([3, 4])].sort_values('Stage')
-        # Basing (potential breakouts)
-        basing_df = dataset[dataset['Stage'] == 1].sort_values('TT_Score', ascending=False)
-
-        # Build HTML
-        html = f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Minervini Stage Analysis - {timestamp}</title>
-    <script src="https://cdn.plot.ly/plotly-latest.min.js"></script>
-    <style>
-{get_base_css()}
-
-.stage-cards {{
-    display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    gap: 16px;
-    margin: 24px 0;
-}}
-.stage-card {{
-    background: #161b22;
-    border: 1px solid #30363d;
-    border-radius: 8px;
-    padding: 20px;
-    text-align: center;
-}}
-.stage-card.s1 {{ border-top: 3px solid #8b949e; }}
-.stage-card.s2 {{ border-top: 3px solid #3fb950; }}
-.stage-card.s3 {{ border-top: 3px solid #d29922; }}
-.stage-card.s4 {{ border-top: 3px solid #f85149; }}
-.stage-card .count {{
-    font-size: 2.5em;
-    font-weight: bold;
-    color: #e6edf3;
-    margin: 8px 0;
-}}
-.stage-card .label {{
-    font-size: 0.9em;
-    color: #8b949e;
-}}
-.stage-card .pct {{
-    font-size: 1.1em;
-    color: #58a6ff;
-}}
-.stage-badge {{
-    display: inline-block;
-    padding: 2px 10px;
-    border-radius: 12px;
-    font-size: 0.85em;
-    font-weight: 600;
-}}
-.stage-badge.s1 {{ background: #21262d; color: #8b949e; }}
-.stage-badge.s2 {{ background: #0d2818; color: #3fb950; }}
-.stage-badge.s3 {{ background: #2d2000; color: #d29922; }}
-.stage-badge.s4 {{ background: #2d0000; color: #f85149; }}
-.tt-pass {{ color: #3fb950; font-weight: bold; }}
-.tt-fail {{ color: #f85149; }}
-.tt-score {{
-    display: inline-block;
-    padding: 2px 8px;
-    border-radius: 4px;
-    font-weight: 600;
-}}
-.tt-score.high {{ background: #0d2818; color: #3fb950; }}
-.tt-score.mid {{ background: #2d2000; color: #d29922; }}
-.tt-score.low {{ background: #2d0000; color: #f85149; }}
-.section-header {{
-    border-bottom: 2px solid #58a6ff;
-    padding-bottom: 8px;
-    margin: 32px 0 16px 0;
-    color: #e6edf3;
-}}
-.key-takeaway {{
-    background: #161b22;
-    border-left: 4px solid #58a6ff;
-    padding: 16px 20px;
-    margin: 16px 0;
-    border-radius: 0 8px 8px 0;
-}}
-.key-takeaway h4 {{ margin: 0 0 8px 0; color: #58a6ff; }}
-.methodology {{
-    background: #161b22;
-    border: 1px solid #30363d;
-    border-radius: 8px;
-    padding: 16px;
-    margin: 16px 0;
-    font-size: 0.9em;
-}}
-@media (max-width: 768px) {{
-    .stage-cards {{ grid-template-columns: repeat(2, 1fr); }}
-}}
-@media (max-width: 480px) {{
-    .stage-cards {{ grid-template-columns: 1fr; }}
-}}
-    </style>
-</head>
-<body>
-{get_nav_bar('Minervini Stage Analysis')}
-
-<div class="container">
-{get_how_it_works('Minervini Stage Analysis', [
-    ('4-Stage Classification', 'Each stock is classified as Basing (1), Advancing (2), Topping (3), or Declining (4)'),
-    ('8-Point Trend Template', 'Evaluates SMA 50/150/200, 52-week range, and RS to score trend strength (0-8)'),
-    ('Buy Zone', 'Stage 2 (Advancing) with bullish MA stack and strong trend — ideal for entries'),
-    ('Exit Candidates', 'Stage 3/4 — take profits or cut losses before further decline'),
-    ('TT Score', 'Count of 8 criteria passed. 7+/8 = strongest setups, drives Momentum score'),
-    ('Stage Signals', 'Buy signals require Stage 1/2. Stage 3/4 generate bearish factors in Signal Engine')
-])}
-
-    <h2>📊 Stage Distribution</h2>
-    <div class="stage-cards">
-        <div class="stage-card s1">
-            <div class="label">Stage 1 — Basing</div>
-            <div class="count">{stage_counts[1]}</div>
-            <div class="pct">{stage_pcts[1]:.1f}%</div>
-            <div class="label">Watch for breakout</div>
-        </div>
-        <div class="stage-card s2">
-            <div class="label">Stage 2 — Advancing</div>
-            <div class="count">{stage_counts[2]}</div>
-            <div class="pct">{stage_pcts[2]:.1f}%</div>
-            <div class="label">✅ Buy Zone</div>
-        </div>
-        <div class="stage-card s3">
-            <div class="label">Stage 3 — Topping</div>
-            <div class="count">{stage_counts[3]}</div>
-            <div class="pct">{stage_pcts[3]:.1f}%</div>
-            <div class="label">⚠️ Take Profits</div>
-        </div>
-        <div class="stage-card s4">
-            <div class="label">Stage 4 — Declining</div>
-            <div class="count">{stage_counts[4]}</div>
-            <div class="pct">{stage_pcts[4]:.1f}%</div>
-            <div class="label">🚫 Exit / Avoid</div>
-        </div>
-    </div>
-
-    <div id="stageChart" style="min-height:350px;"></div>
-
-    <div class="key-takeaway">
-        <h4>🔑 Key Takeaways</h4>
-        <ul>
-            <li><strong>{stage_counts[2]}</strong> stocks ({stage_pcts[2]:.0f}%) in Stage 2 — actively advancing, suitable for buying or adding</li>
-            <li><strong>{(dataset['TT_Score'] >= 7).sum()}</strong> stocks pass the full Trend Template (7+/8 criteria) — the strongest setups</li>
-            <li><strong>{stage_counts[3] + stage_counts[4]}</strong> stocks ({stage_pcts[3] + stage_pcts[4]:.0f}%) in Stage 3/4 — consider exiting or tightening stops</li>
-            <li><strong>{stage_counts[1]}</strong> stocks ({stage_pcts[1]:.0f}%) in Stage 1 — basing, watch for potential breakout into Stage 2</li>
-        </ul>
-    </div>
-"""
-
-        # Stage 2 table (Buy Zone)
-        html += self._generate_stage_table(
-            stage2_df, 'Stage 2 — Advancing (Buy Zone)',
-            '🟢 These stocks have a bullish MA stack (SMA50 > SMA150 > SMA200) and pass ≥6/8 Trend Template criteria. Ideal for swing trades and position building.',
-            's2'
-        )
-
-        # Full Trend Template table
-        html += self._generate_stage_table(
-            full_tt_df, 'Full Trend Template (7+/8 Criteria)',
-            '⭐ The strongest setups — stocks passing 7 or more of 8 Trend Template criteria. These represent the highest conviction opportunities.',
-            's2'
-        )
-
-        # Stage 3/4 Exit candidates
-        html += self._generate_stage_table(
-            exit_df, 'Stage 3/4 — Exit Candidates',
-            '🔴 These stocks are in distribution (Stage 3) or declining (Stage 4). Consider taking profits, tightening stop-losses, or exiting positions.',
-            's4'
-        )
-
-        # Stage 1 Basing (watchlist)
-        html += self._generate_stage_table(
-            basing_df, 'Stage 1 — Basing (Watchlist)',
-            '⚪ Consolidating stocks. Watch for breakout above SMA50 with increasing volume — could transition to Stage 2.',
-            's1'
-        )
-
-        # Trend Template methodology
-        html += """
-    <h2 class="section-header">📋 Trend Template — 8-Point Checklist</h2>
-    <div class="methodology">
-        <p>Mark Minervini's Trend Template identifies stocks in a confirmed Stage 2 uptrend. All 8 criteria should ideally pass, but stocks with 6+/8 are considered strong setups.</p>
-        <table>
-            <thead>
-                <tr>
-                    <th onclick="sortTable(this)">#</th>
-                    <th onclick="sortTable(this)">Criterion</th>
-                    <th onclick="sortTable(this)">What It Checks</th>
-                    <th onclick="sortTable(this)">Why It Matters</th>
-                </tr>
-            </thead>
-            <tbody>
-                <tr><td>1</td><td>Price > SMA150 & SMA200</td><td>Stock above both long-term averages</td><td>Confirms long-term uptrend</td></tr>
-                <tr><td>2</td><td>SMA150 > SMA200</td><td>Medium-term MA above long-term</td><td>Trend acceleration</td></tr>
-                <tr><td>3</td><td>SMA200 trending up ≥1 month</td><td>SMA200 slope positive</td><td>Sustained institutional support</td></tr>
-                <tr><td>4</td><td>SMA50 > SMA150 & SMA200</td><td>Short-term leading</td><td>Bullish MA stack confirmed</td></tr>
-                <tr><td>5</td><td>Price > SMA50</td><td>Above short-term trend</td><td>Immediate momentum positive</td></tr>
-                <tr><td>6</td><td>Price ≥25% above 52w Low</td><td>Distance from bottom</td><td>Not languishing near lows</td></tr>
-                <tr><td>7</td><td>Price within 25% of 52w High</td><td>Near highs territory</td><td>Strength, not deep correction</td></tr>
-                <tr><td>8</td><td>RS > 0</td><td>Outperforming NIFTY 500</td><td>Relative strength vs market</td></tr>
-            </tbody>
-        </table>
-    </div>
-"""
-
-        # Plotly chart
-        html += f"""
-    <script>
-{get_sortable_table_js()}
-
-// Stage distribution pie chart
-var stageData = [{{
-    values: [{stage_counts[1]}, {stage_counts[2]}, {stage_counts[3]}, {stage_counts[4]}],
-    labels: ['Stage 1 — Basing', 'Stage 2 — Advancing', 'Stage 3 — Topping', 'Stage 4 — Declining'],
-    type: 'pie',
-    marker: {{
-        colors: ['#8b949e', '#3fb950', '#d29922', '#f85149']
-    }},
-    textinfo: 'label+value+percent',
-    textfont: {{ color: '#e6edf3', size: 13 }},
-    hole: 0.4
-}}];
-
-Plotly.newPlot('stageChart', stageData, {{
-    title: {{ text: 'Portfolio Stage Distribution', font: {{ color: '#e6edf3', size: 16 }} }},
-    paper_bgcolor: '#161b22',
-    plot_bgcolor: '#0d1117',
-    font: {{ color: '#c9d1d9' }},
-    showlegend: true,
-    legend: {{ font: {{ color: '#c9d1d9' }} }},
-    margin: {{ t: 50, b: 30, l: 30, r: 30 }}
-}}, {{responsive: true}});
-    </script>
-
-    <div style="text-align:center; padding:20px; color:#8b949e; font-size:0.85em;">
-        Generated on {datetime.now().strftime('%Y-%m-%d %H:%M')} | Mark Minervini Stage Analysis
-    </div>
-</div>
-</body>
-</html>"""
-
+        html = self._build_report_html(dataset, timestamp)
+        os.makedirs(os.path.dirname(output_path), exist_ok=True)
         with open(output_path, 'w', encoding='utf-8') as f:
             f.write(html)
 
         print(f"   📊 Minervini Stage Analysis report: {output_path}")
         return output_path
 
-    def _generate_stage_table(self, df: pd.DataFrame, title: str, description: str, style_class: str) -> str:
-        """Generate an HTML table section for a subset of stocks."""
-        html = f'\n    <h2 class="section-header">{title}</h2>\n'
-        html += f'    <p>{description}</p>\n'
+    # ------------------------------------------------------------------
+    # Report building
+    # ------------------------------------------------------------------
+    def _build_report_html(self, dataset: pd.DataFrame, timestamp: str) -> str:
+        total = len(dataset)
+        stages = pd.to_numeric(dataset.get('Stage', pd.Series(dtype=float)), errors='coerce').fillna(1).astype(int)
+        tt_scores = pd.to_numeric(dataset.get('TT_Score', pd.Series(dtype=float)), errors='coerce').fillna(0).astype(int)
+        alloc_col = next((c for c in ('Percentage_Allocation', 'Allocation_Pct') if c in dataset.columns), None)
+        alloc = (pd.to_numeric(dataset[alloc_col], errors='coerce').fillna(0) if alloc_col
+                 else pd.Series(0.0, index=dataset.index))
+        alloc_total = alloc.sum() or 1.0
 
+        counts = {s: int((stages == s).sum()) for s in (1, 2, 3, 4)}
+        pcts = {s: (counts[s] / total * 100) if total else 0.0 for s in counts}
+        cap = {s: float(alloc[stages == s].sum() / alloc_total * 100) for s in counts}
+        tt7 = int((tt_scores >= 7).sum())
+
+        # Evaluate rules once per row (reason + criteria matrix)
+        evals = [self.classify_stage(row) for _, row in dataset.iterrows()]
+
+        kpis = render_kpis([
+            ('Stage 2 · Advancing', counts[2], f'{pcts[2]:.0f}% of stocks · {cap[2]:.0f}% capital', STAGE_COLORS[2]),
+            ('Stage 1 · Basing', counts[1], f'{pcts[1]:.0f}% · {cap[1]:.0f}% capital', STAGE_COLORS[1]),
+            ('Stage 3 · Topping', counts[3], f'{pcts[3]:.0f}% · {cap[3]:.0f}% capital', STAGE_COLORS[3]),
+            ('Stage 4 · Declining', counts[4], f'{pcts[4]:.0f}% · {cap[4]:.0f}% capital', STAGE_COLORS[4]),
+            ('Trend Template 7+/8', tt7, 'strongest setups', '#58a6ff'),
+            ('Capital at risk (S3+S4)', f'{cap[3] + cap[4]:.0f}%', 'of portfolio allocation', '#f0883e'),
+        ])
+
+        def subset(stage, sort_by, ascending=False):
+            idx = [i for i, s in enumerate(stages) if s == stage]
+            sub = dataset.iloc[idx].copy()
+            sub['_reason'] = [evals[i]['reason'] for i in idx]
+            sub['_alloc'] = alloc.iloc[idx].values
+            if sort_by in sub.columns:
+                sub = sub.sort_values(sort_by, ascending=ascending)
+            return sub
+
+        stage_notes = {
+            2: '🟢 Bullish MA stack (SMA50 &gt; SMA150 &gt; SMA200), ≥6/8 Trend Template, price above a non-falling SMA200. Buy/add on pullbacks to SMA50; trail stops under SMA50.',
+            1: '⚪ Basing below/around a flattening SMA200, or rebounding while SMA200 still declines. Watch for a breakout above SMA50/SMA150 on volume.',
+            3: '🟡 Prior uptrend structure but SMA200 flattening or price lost SMA50 — distribution. Take partial profits, tighten stops to SMA150/SMA200.',
+            4: '🔴 Price below a <b>falling</b> SMA200 and below SMA50 — confirmed downtrend. Exit or avoid; largest allocations listed first.',
+        }
+        tabs = [('📊 Overview', self._overview_html(counts, pcts, cap, tt7), None)]
+        for stage, sort_by, asc in ((2, 'TT_Score', False), (1, 'TT_Score', False), (3, '_alloc', False), (4, '_alloc', False)):
+            body = (f"<p class='methodology'>{stage_notes[stage]}</p>"
+                    + self._stage_table(subset(stage, sort_by, asc), f'mv-s{stage}'))
+            tabs.append((STAGE_META[stage]['name'].replace(' — ', ' · '), body, counts[stage], STAGE_COLORS[stage]))
+        tabs.append(('📋 Trend Template', self._tt_matrix_html(dataset, stages, tt_scores, evals), tt7, '#58a6ff'))
+        tabs.append(('📖 Guide', self._guide_html(), None))
+
+        return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Minervini Stage Analysis - {timestamp}</title>
+<script src="https://cdn.plot.ly/plotly-3.1.0.min.js"></script>
+<style>{get_base_css()}
+.ttm td.y {{ color:#3fb950; text-align:center; }} .ttm td.n {{ color:#f85149; text-align:center; }}
+.st1 {{ color:{STAGE_COLORS[1]}; }} .st2 {{ color:{STAGE_COLORS[2]}; }} .st3 {{ color:{STAGE_COLORS[3]}; }} .st4 {{ color:{STAGE_COLORS[4]}; }}
+</style>
+<script>{get_sortable_table_js()}</script>
+</head>
+<body>
+{get_nav_bar('Minervini Stage Analysis')}
+<div class="container">
+<h1>📈 Minervini Stage Analysis</h1>
+<p class="subtitle">{total} holdings · Generated {datetime.now().strftime('%Y-%m-%d %H:%M')} · RS vs NIFTY 500</p>
+{kpis}
+{render_tabs('mv', tabs)}
+<div class="footer">Mark Minervini Stage Analysis &bull; Portfolio Analysis System</div>
+</div>
+<script>
+Plotly.newPlot('stageChart', [{{
+    values: [{counts[1]}, {counts[2]}, {counts[3]}, {counts[4]}],
+    labels: ['Stage 1 — Basing', 'Stage 2 — Advancing', 'Stage 3 — Topping', 'Stage 4 — Declining'],
+    type: 'pie', hole: 0.45, sort: false,
+    marker: {{ colors: ['{STAGE_COLORS[1]}', '{STAGE_COLORS[2]}', '{STAGE_COLORS[3]}', '{STAGE_COLORS[4]}'] }},
+    textinfo: 'label+value+percent', textfont: {{ color: '#e6edf3', size: 12 }}
+}}], {{
+    template: 'plotly_dark', paper_bgcolor: '#161b22', plot_bgcolor: '#0d1117',
+    font: {{ color: '#c9d1d9' }}, showlegend: false, height: 320,
+    margin: {{ t: 20, b: 20, l: 20, r: 20 }}
+}}, {{responsive: true, displayModeBar: false}});
+</script>
+</body>
+</html>"""
+
+    def _overview_html(self, counts, pcts, cap, tt7) -> str:
+        return f"""
+<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;align-items:start">
+  <div class="section"><div id="stageChart" style="min-height:320px"></div></div>
+  <div class="section">
+    <h3>🔑 Key Takeaways</h3>
+    <ul style="padding-left:18px">
+      <li><b>{counts[2]}</b> stocks ({pcts[2]:.0f}%, {cap[2]:.0f}% of capital) in Stage 2 — advancing; buy/add on pullbacks.</li>
+      <li><b>{tt7}</b> stocks pass 7+/8 Trend Template criteria — highest-conviction setups.</li>
+      <li><b>{counts[3] + counts[4]}</b> stocks ({pcts[3] + pcts[4]:.0f}%, <b>{cap[3] + cap[4]:.0f}% of capital</b>) in Stage 3/4 — tighten stops or exit.</li>
+      <li><b>{counts[1]}</b> stocks ({pcts[1]:.0f}%) basing in Stage 1 — watchlist for Stage 2 breakouts.</li>
+    </ul>
+    <h3 style="margin-top:12px">Stage rules (first match wins)</h3>
+    <ol style="padding-left:18px;color:#8b949e;font-size:0.9em">
+      <li><b style="color:{STAGE_COLORS[2]}">Stage 2</b>: SMA50 &gt; SMA150 &gt; SMA200, TT ≥6/8, price &gt; SMA200, SMA200 not falling.</li>
+      <li><b style="color:{STAGE_COLORS[4]}">Stage 4</b>: price &lt; SMA200, SMA200 falling (1-month slope &lt; −{self.sma200_flat_band}%), price &lt; SMA50.</li>
+      <li><b style="color:{STAGE_COLORS[3]}">Stage 3</b>: prior advance (SMA50 or SMA150 &gt; SMA200), SMA200 not falling, and price &lt; SMA50 or SMA200 flat (|slope| ≤ {self.sma200_flat_band}%).</li>
+      <li><b style="color:{STAGE_COLORS[1]}">Stage 1</b>: everything else — basing around a flat SMA200 or rebounding while it still declines.</li>
+    </ol>
+  </div>
+</div>"""
+
+    def _stage_table(self, df: pd.DataFrame, table_id: str) -> str:
         if df.empty:
-            html += '    <p style="color:#8b949e; font-style:italic;">No stocks in this category.</p>\n'
-            return html
+            return "<p style='color:#8b949e;font-style:italic'>No stocks in this stage.</p>"
+        sig_colors = {'Strong Buy': '#3fb950', 'Buy': '#56d364', 'Hold': '#d29922', 'Sell': '#f0883e', 'Strong Sell': '#f85149'}
+        columns = ['Symbol', 'CMP', 'TT', 'Why', 'SMA200 Slope', 'vs SMA50', 'vs SMA200', '52wH%', '52wL%',
+                   'RS', 'RS Trend', '1M%', 'Score', 'Signal', 'Alloc%', 'Action']
+        rows, attrs = [], []
+        signals = []
+        for _, r in df.iterrows():
+            cmp = _safe(r, 'CMP', 0)
+            s50, s200 = _safe(r, 'SMA50', 0), _safe(r, 'SMA200', 0)
+            tt = int(_safe(r, 'TT_Score', 0))
+            sig = str(r.get('Signal', '') or '')
+            signals.append(sig)
+            rows.append([
+                {'text': symbol_link(r.get('Symbol', '')), 'html': True},
+                f'{cmp:,.2f}',
+                {'text': f'{tt}/8', 'class': 'positive' if tt >= 7 else 'neutral' if tt >= 5 else 'negative'},
+                {'text': r.get('_reason', '')},
+                _signed(_safe(r, 'SMA200_Slope', 0), '%'),
+                _signed((cmp / s50 - 1) * 100 if s50 > 0 else 0, '%'),
+                _signed((cmp / s200 - 1) * 100 if s200 > 0 else 0, '%'),
+                _signed(_safe(r, '52wHCh%', 0), '%'),
+                _signed(_safe(r, '52wLCh%', 0), '%'),
+                _signed(_safe(r, 'RS', 0), ''),
+                str(r.get('RS_Trend', '') or ''),
+                _signed(_safe(r, '1M%', 0), '%'),
+                f"{_safe(r, 'Composite_Score', 0):.0f}",
+                {'text': tag_pill(sig, sig_colors.get(sig, '#8b949e')) if sig else '', 'html': True},
+                f"{_safe(r, '_alloc', 0):.2f}",
+                str(r.get('Stage_Action', '') or ''),
+            ])
+            attrs.append({'data-tags': _slug_tag(sig), 'data-sym': base_symbol(r.get('Symbol', ''))})
+        chips = [(_slug_tag(s), s, signals.count(s), sig_colors.get(s, '#8b949e'))
+                 for s in ('Strong Buy', 'Buy', 'Hold', 'Sell', 'Strong Sell') if s in signals]
+        bar = render_filter_bar(table_id, [('Signal', chips)]) if chips else ''
+        return bar + render_table(columns, rows, table_id=table_id, row_attrs=attrs, sort_hint=False)
 
-        # Select display columns
-        cols = ['Symbol', 'CMP', 'Stage', 'TT_Score', 'SMA50', 'SMA150', 'SMA200',
-                '52wHCh%', '52wLCh%', 'RS', '1W%', '1M%', 'Composite_Score', 'Signal', 'Swing_Trend', 'Stage_Action']
-        available = [c for c in cols if c in df.columns]
-        display = df[available].copy()
+    def _tt_matrix_html(self, dataset, stages, tt_scores, evals) -> str:
+        short = ['P>150&200', '150>200', '200↑', '50>150&200', 'P>50',
+                 f'≥{self.min_above_52w_low}% 52wL', f'≤{self.max_below_52w_high}% 52wH', 'RS>0']
+        columns = ['Symbol', 'Stage', 'TT'] + short
+        order = sorted(range(len(dataset)), key=lambda i: (-tt_scores.iloc[i], stages.iloc[i]))
+        rows, attrs = [], []
+        for i in order:
+            r = dataset.iloc[i]
+            st, tt = int(stages.iloc[i]), int(tt_scores.iloc[i])
+            crit = evals[i]['tt_result']['criteria']
+            # Compact cells (short CSS classes) keep this 8-column matrix light
+            cells = [base_symbol(r.get('Symbol', '')),
+                     {'text': f'S{st}', 'class': f'st{st}'},
+                     {'text': f'{tt}/8', 'class': 'positive' if tt >= 7 else 'neutral' if tt >= 5 else 'negative'}]
+            for c in crit:
+                cells.append({'text': '✓', 'class': 'y'} if c['passed'] else {'text': '✗', 'class': 'n'})
+            rows.append(cells)
+            band = 'tt8' if tt == 8 else 'tt7' if tt == 7 else 'tt6' if tt == 6 else 'ttlow'
+            attrs.append({'data-tags': f's{st} {band}', 'data-sym': base_symbol(r.get('Symbol', ''))})
+        n = lambda tag: sum(1 for a in attrs if f' {tag} ' in f" {a['data-tags']} ")
+        bar = render_filter_bar('mv-tt', [
+            ('Stage', [(f's{s}', f'S{s}', n(f's{s}'), STAGE_COLORS[s]) for s in (1, 2, 3, 4)]),
+            ('TT score', [('tt8', '8/8', n('tt8'), '#3fb950'), ('tt7', '7/8', n('tt7'), '#56d364'),
+                          ('tt6', '6/8', n('tt6'), '#d29922'), ('ttlow', '≤5', n('ttlow'), '#f85149')]),
+        ])
+        return ("<p class='methodology'>Pass/fail of each of the 8 Trend Template criteria for every holding. "
+                "Filter by stage or score; ✓ = passed.</p>" + bar
+                + "<div class='ttm'>" + render_table(columns, rows, table_id='mv-tt', row_attrs=attrs, sort_hint=False)
+                + "</div>")
 
-        html += '    <div class="table-wrapper">\n    <table>\n        <thead><tr>\n'
-        for col in available:
-            html += f'            <th onclick="sortTable(this)">{col}</th>\n'
-        html += '        </tr></thead>\n        <tbody>\n'
+    def _guide_html(self) -> str:
+        rows = [
+            ['1', 'Price > SMA150 & SMA200', 'Stock above both long-term averages', 'Confirms long-term uptrend'],
+            ['2', 'SMA150 > SMA200', 'Medium-term MA above long-term', 'Trend acceleration'],
+            ['3', 'SMA200 trending up ≥1 month', f'SMA200 % change over {self.sma200_trend_days - 1} trading days > 0', 'Sustained institutional support'],
+            ['4', 'SMA50 > SMA150 & SMA200', 'Short-term leading', 'Bullish MA stack confirmed'],
+            ['5', 'Price > SMA50', 'Above short-term trend', 'Immediate momentum positive'],
+            ['6', f'Price ≥{self.min_above_52w_low}% above 52w Low', 'Distance from bottom', 'Not languishing near lows'],
+            ['7', f'Price within {self.max_below_52w_high}% of 52w High', 'Near highs territory', 'Strength, not deep correction'],
+            ['8', 'RS > 0', 'Period return minus NIFTY 500 return', 'Relative strength vs market'],
+        ]
+        how = get_how_it_works('How This Report Works', [
+            ('4-Stage Classification', 'Each stock is classified as Basing (1), Advancing (2), Topping (3), or Declining (4) — see rules in Overview'),
+            ('8-Point Trend Template', 'Evaluates SMA 50/150/200, 52-week range, and RS vs NIFTY 500 to score trend strength (0-8)'),
+            ('Buy Zone', 'Stage 2 with bullish MA stack — entries on pullbacks to SMA50'),
+            ('Exit Candidates', 'Stage 3/4 — take profits or cut losses before further decline'),
+            ('Stage Signals', 'Buy signals require Stage 1/2. Stage 3/4 generate bearish factors in the Signal Engine'),
+            ('Symbols', 'Click a symbol to open it in the Action Center'),
+        ])
+        return how + render_table(['#', 'Criterion', 'What It Checks', 'Why It Matters'], rows, sort_hint=False)
 
-        for _, row in display.iterrows():
-            html += '        <tr>\n'
-            for col in available:
-                val = row[col]
-                cell_style = ''
-                cell_content = val
 
-                if col == 'Stage':
-                    badge_class = f's{int(val)}'
-                    stage_labels = {1: 'S1-Base', 2: 'S2-Advance', 3: 'S3-Top', 4: 'S4-Decline'}
-                    cell_content = f'<span class="stage-badge {badge_class}">{stage_labels.get(int(val), val)}</span>'
-                elif col == 'TT_Score':
-                    score = int(val) if not pd.isna(val) else 0
-                    cls = 'high' if score >= 7 else 'mid' if score >= 5 else 'low'
-                    cell_content = f'<span class="tt-score {cls}">{score}/8</span>'
-                elif col in ('52wHCh%', 'RS', 'Composite_Score', '1W%', '1M%'):
-                    try:
-                        v = float(val)
-                        cell_style = f' style="color: {"#3fb950" if v >= 0 else "#f85149"}"'
-                        cell_content = f'{v:.2f}'
-                    except (ValueError, TypeError):
-                        cell_content = val
-                elif col == '52wLCh%':
-                    try:
-                        v = float(val)
-                        cell_style = f' style="color: {"#3fb950" if v >= 25 else "#d29922" if v >= 10 else "#f85149"}"'
-                        cell_content = f'{v:.2f}'
-                    except (ValueError, TypeError):
-                        cell_content = val
-                elif col in ('CMP', 'SMA50', 'SMA150', 'SMA200'):
-                    try:
-                        cell_content = f'{float(val):,.2f}'
-                    except (ValueError, TypeError):
-                        cell_content = val
+STAGE_COLORS = {1: '#8b949e', 2: '#3fb950', 3: '#d29922', 4: '#f85149'}
 
-                html += f'            <td{cell_style}>{cell_content}</td>\n'
-            html += '        </tr>\n'
 
-        html += '        </tbody>\n    </table>\n    </div>\n'
-        return html
+def _slug_tag(text) -> str:
+    return str(text).strip().lower().replace(' ', '-') or 'none'
+
+
+def _signed(value: float, suffix: str = '%') -> Dict:
+    """Signed, colour-coded table cell rounded to 2 decimals."""
+    return {'text': f'{value:+.2f}{suffix}', 'class': 'positive' if value >= 0 else 'negative'}
 
 
 def _safe(row, col, default=0):

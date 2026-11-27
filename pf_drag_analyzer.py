@@ -1,781 +1,785 @@
 #!/usr/bin/env python3
 """
-Portfolio Drag Analyzer - Interactive Stock Impact Analysis
-===========================================================
-Creates an interactive report to identify which stocks are dragging down portfolio returns.
-User can deselect stocks via legend and see real-time portfolio recalculation.
+Portfolio Drag & Risk-Contribution Analyzer
+===========================================
+Answers two questions for the *current* portfolio (current market-value weights):
+
+1. Backward: which holdings dragged the last 1Y / 3M return?  (leave-one-out impact)
+2. Forward:  where is the next loss most likely to come from?  (risk contribution)
+
+All risk math lives in module-level functions so it can be unit-tested and reused by
+``pf_optimizer.py`` and by the Action Center via :func:`get_risk_metrics`.
+
+Conventions
+-----------
+* Weights: current market value ``CMP x DP_Bal`` (fallback ``Percentage_Allocation``,
+  then equal weight), normalised to 1.
+* Portfolio return series: constant current weights, rebalanced daily, renormalised over
+  holdings that have a price on that day (newly listed stocks do not bias the series).
+* Beta / downside beta: **weekly** returns over the last 52 weeks vs the configured
+  benchmark (NIFTY 500 ``^CRSLDX``). Weekly data reduces the non-synchronous-trading bias
+  of daily betas for small/mid caps.
+* Covariance: last 252 trading days, pairwise sample covariance shrunk toward a
+  constant-correlation target (Ledoit-Wolf style, intensity ``N/(N+T)`` clipped to
+  [0.1, 0.8]) and repaired to be positive semi-definite.
+* Risk contribution (Euler / MCTR decomposition): ``RC_i = w_i (Σw)_i / σ_p``;
+  ``Σ RC_i = σ_p``. ``risk_contrib_pct = RC_i / σ_p x 100``.
+* Annualisation: 252 trading days. Volatility is ``std x sqrt(252)``.
 """
 
-import pandas as pd
-import numpy as np
-import plotly.graph_objects as go
-from datetime import datetime
 import json
 import os
-import plotly.offline as pyo
 from datetime import datetime
-import json
+
+import numpy as np
+import pandas as pd
+
 from config_manager import get_config
-from report_style import get_base_css, get_sortable_table_js, get_nav_bar, get_how_it_works
+from report_style import (get_base_css, get_sortable_table_js, get_nav_bar, get_how_it_works,
+                          render_tabs, render_filter_bar, render_table, render_kpis, tag_pill,
+                          symbol_link, base_symbol, html_escape)
 
-class PortfolioDragAnalyzer:
-    """Analyze which stocks are dragging down portfolio performance through interactive deselection"""
-    
-    def __init__(self, comprehensive_dataset: pd.DataFrame, historical_data: pd.DataFrame):
-        self.dataset = comprehensive_dataset  # read-only reference, no copy needed
-        self.historical_data = historical_data.copy()  # copy needed: date column mutation
-        self.config = get_config()
-        
-        # Prepare historical data with proper date handling
-        # System standard: use lowercase 'date' column
-        if 'Date' in self.historical_data.columns and 'date' not in self.historical_data.columns:
-            self.historical_data.rename(columns={'Date': 'date'}, inplace=True)
-        
-        if 'date' in self.historical_data.columns:
-            self.historical_data['date'] = pd.to_datetime(self.historical_data['date'])
-            self.historical_data = self.historical_data.set_index('date')
-        elif hasattr(self.historical_data, 'index') and isinstance(self.historical_data.index, pd.RangeIndex):
-            # If no date column and index is range, we have a problem - cannot proceed
-            raise ValueError("Historical data must have a 'date' column or DatetimeIndex")
-        
-        # Ensure index is datetime type  
-        if not isinstance(self.historical_data.index, pd.DatetimeIndex):
-            try:
-                self.historical_data.index = pd.to_datetime(self.historical_data.index)
-            except:
-                # If conversion fails, the index might already be datetime but not recognized
-                pass
-        
-        # Get last 1 year of data
-        end_date = self.historical_data.index.max()
-        start_date = end_date - pd.Timedelta(days=365)
-        self.historical_data = self.historical_data[self.historical_data.index >= start_date]
-        self.historical_data.sort_index(inplace=True)
-    
-    def calculate_stock_performance_impact(self) -> dict:
-        """Calculate individual stock performance and impact on portfolio"""
-        symbols = self.dataset['Symbol'].tolist()
-        stock_impacts = {}
-        
-        # Calculate portfolio with all stocks
-        all_portfolio_return = self.calculate_portfolio_returns(symbols)
-        
-        # Calculate portfolio without each stock to see impact
-        for symbol in symbols:
-            remaining_symbols = [s for s in symbols if s != symbol]
-            if len(remaining_symbols) > 0:
-                without_stock_return = self.calculate_portfolio_returns(remaining_symbols)
-                
-                # Calculate impact (positive means stock was dragging down)
-                if all_portfolio_return['current_return'] is not None and without_stock_return['current_return'] is not None:
-                    impact = without_stock_return['current_return'] - all_portfolio_return['current_return']
-                else:
-                    impact = 0
-                
-                # Calculate drawdown metrics for individual stock
-                drawdown_metrics = self.calculate_stock_drawdown(symbol)
-                
-                # Get stock return percentage from dataset (using corrected Profit_Loss_Pct)
-                stock_info = self.dataset[self.dataset['Symbol'] == symbol]
-                if not stock_info.empty:
-                    stock_return_pct = stock_info.iloc[0].get('Profit_Loss_Pct', 0)
-                else:
-                    stock_return_pct = self.get_individual_stock_return(symbol)
-                
-                stock_impacts[symbol] = {
-                    'impact': round(impact, 2),
-                    'is_dragger': bool(impact > 0.1),  # Convert to JSON-serializable bool
-                    'individual_return': round(stock_return_pct, 2),
-                    'max_drawdown': drawdown_metrics['max_drawdown'],
-                    'current_drawdown': drawdown_metrics['current_drawdown'],
-                    'from_52w_high': drawdown_metrics['from_52w_high'],
-                    'from_52w_low': drawdown_metrics['from_52w_low'],
-                    'drawdown_duration': drawdown_metrics['drawdown_duration']
-                }
-        
-        return stock_impacts
-    
-    def calculate_stock_drawdown(self, symbol: str) -> dict:
-        """Calculate comprehensive drawdown metrics for individual stock"""
-        stock_data = self.historical_data[self.historical_data['Symbol'] == symbol].copy()
-        
-        if stock_data.empty:
-            return {
-                'max_drawdown': 0,
-                'current_drawdown': 0,
-                'from_52w_high': 0,
-                'from_52w_low': 0,
-                'drawdown_duration': 0
-            }
-        
-        stock_data = stock_data.sort_index()
-        prices = stock_data['close']
-        
-        # Calculate rolling maximum (peak prices)
-        rolling_max = prices.expanding().max()
-        
-        # Calculate drawdown from peaks
-        drawdown = (prices - rolling_max) / rolling_max * 100
-        max_drawdown = round(drawdown.min(), 2)
-        current_drawdown = round(drawdown.iloc[-1], 2)
-        
-        # Calculate 52-week high/low percentages (matching existing logic)
-        if len(prices) >= 252:  # At least 1 year of data
-            high_52w = prices.tail(252).max()
-            low_52w = prices.tail(252).min()
+TRADING_DAYS = 252
+RISK_FREE_RATE = 0.065          # India 10Y G-Sec / T-bill proxy
+PLOTLY_CDN = "https://cdn.plot.ly/plotly-2.35.2.min.js"
+DEFAULT_BENCHMARK = "^CRSLDX"
+
+SPIKE = dict(showspikes=True, spikemode='across', spikesnap='cursor', spikethickness=1,
+             spikedash='dot', spikecolor='#8b949e')
+
+# Tag definitions shared by drag tables and the Action Center export
+TAG_STYLE = {
+    'drag': ('Drag', '#f85149'),
+    'top-risk': ('Top risk', '#f0883e'),
+    'high-risk': ('Risk > weight', '#d29922'),
+    'diversifier': ('Diversifier', '#3fb950'),
+    'high-beta': ('High beta', '#a371f7'),
+    'deep-dd': ('Deep drawdown', '#ff7b72'),
+}
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Small helpers
+# ──────────────────────────────────────────────────────────────────────
+def _r(x, n=2):
+    """Round to ``n`` decimals; NaN/inf/None -> None (JSON null)."""
+    try:
+        if x is None:
+            return None
+        xf = float(x)
+        if not np.isfinite(xf):
+            return None
+        return round(xf, n)
+    except (TypeError, ValueError):
+        return None
+
+
+def _rl(values, n=2):
+    return [_r(v, n) for v in values]
+
+
+def dark_layout(height=420, **kw) -> dict:
+    """Plotly layout dict following the project dark-theme conventions."""
+    layout = dict(
+        template='plotly_dark', paper_bgcolor='#161b22', plot_bgcolor='#0d1117',
+        font=dict(color='#c9d1d9', size=12), hovermode='closest', height=height,
+        margin=dict(l=60, r=30, t=50, b=50),
+        legend=dict(bgcolor='rgba(22,27,34,0.9)', bordercolor='#30363d', borderwidth=1),
+        xaxis=dict(gridcolor='#21262d', **SPIKE), yaxis=dict(gridcolor='#21262d', **SPIKE),
+    )
+    for k, v in kw.items():
+        if isinstance(v, dict) and isinstance(layout.get(k), dict):
+            layout[k] = {**layout[k], **v}
         else:
-            high_52w = prices.max()
-            low_52w = prices.min()
-        
-        current_price = prices.iloc[-1]
-        from_52w_high = round(((current_price - high_52w) / high_52w) * 100, 2)  # 52wHCh% logic
-        from_52w_low = round(((current_price - low_52w) / low_52w) * 100, 2)    # 52wLCh% logic
-        
-        # Calculate drawdown duration (days since last peak)
-        drawdown_duration = 0
-        if current_drawdown < -0.1:  # If currently in drawdown
-            last_peak_idx = rolling_max[rolling_max == rolling_max.iloc[-1]].index[-1]
-            current_idx = prices.index[-1]
-            drawdown_duration = (current_idx - last_peak_idx).days
-        
-        return {
-            'max_drawdown': max_drawdown,
-            'current_drawdown': current_drawdown,
-            'from_52w_high': from_52w_high,
-            'from_52w_low': from_52w_low,
-            'drawdown_duration': drawdown_duration
-        }
+            layout[k] = v
+    return layout
 
-    def get_individual_stock_return(self, symbol: str) -> float:
-        """Get individual stock's cumulative return"""
-        stock_data = self.historical_data[self.historical_data['Symbol'] == symbol].copy()
-        
-        if stock_data.empty:
-            return 0
-        
-        stock_data = stock_data.sort_index()
-        daily_returns = stock_data['close'].pct_change(fill_method=None).dropna()
-        
-        if len(daily_returns) == 0:
-            return 0
-            
-        cumulative_return = (1 + daily_returns).cumprod().iloc[-1] - 1
-        return round(cumulative_return * 100, 2)
-    
-    def calculate_portfolio_returns(self, selected_symbols: list) -> dict:
-        """Calculate equally weighted portfolio returns for selected symbols"""
-        if not selected_symbols:
-            return {
-                'portfolio_dates': [],
-                'portfolio_returns': [],
-                'current_return': None,
-                'max_return': None,
-                'min_return': None,
-                'volatility': None
-            }
-        
-        portfolio_returns_list = []
-        
-        # Calculate daily returns for each selected stock
-        for symbol in selected_symbols:
-            # Use .query() method to avoid comparison issues
-            try:
-                stock_data = self.historical_data.query(f"Symbol == '{symbol}'").copy()
-            except:
-                # Fallback method if query fails
-                stock_data = self.historical_data[self.historical_data['Symbol'].str.equals(symbol)].copy()
-            
-            if not stock_data.empty:
-                stock_data['Daily_Return'] = stock_data['close'].pct_change(fill_method=None)
-                portfolio_returns_list.append(stock_data[['Daily_Return']])
-        
-        if not portfolio_returns_list:
-            return {
-                'portfolio_dates': [],
-                'portfolio_returns': [],
-                'current_return': None,
-                'max_return': None,
-                'min_return': None,
-                'volatility': None
-            }
-        
-        # Calculate equally weighted portfolio returns
-        all_daily_returns = pd.concat(portfolio_returns_list)
-        daily_portfolio_return = all_daily_returns.groupby(all_daily_returns.index)['Daily_Return'].mean().dropna()
-        
-        if len(daily_portfolio_return) == 0:
-            return {
-                'portfolio_dates': [],
-                'portfolio_returns': [],
-                'current_return': None,
-                'max_return': None,
-                'min_return': None,
-                'volatility': None
-            }
-        
-        cumulative_portfolio_return = (1 + daily_portfolio_return).cumprod() - 1
-        cumulative_portfolio_return_pct = cumulative_portfolio_return * 100
-        
-        # Calculate portfolio drawdown
-        portfolio_peaks = cumulative_portfolio_return_pct.expanding().max()
-        portfolio_drawdown = (cumulative_portfolio_return_pct - portfolio_peaks)
-        max_portfolio_drawdown = round(portfolio_drawdown.min(), 2) if len(portfolio_drawdown) > 0 else 0
-        current_portfolio_drawdown = round(portfolio_drawdown.iloc[-1], 2) if len(portfolio_drawdown) > 0 else 0
-        
-        return {
-            'portfolio_dates': cumulative_portfolio_return.index.strftime('%Y-%m-%d').tolist(),
-            'portfolio_returns': cumulative_portfolio_return_pct.tolist(),
-            'current_return': round(cumulative_portfolio_return_pct.iloc[-1], 2) if len(cumulative_portfolio_return_pct) > 0 else None,
-            'max_return': round(cumulative_portfolio_return_pct.max(), 2) if len(cumulative_portfolio_return_pct) > 0 else None,
-            'min_return': round(cumulative_portfolio_return_pct.min(), 2) if len(cumulative_portfolio_return_pct) > 0 else None,
-            'volatility': round(daily_portfolio_return.std() * 100, 2) if len(daily_portfolio_return) > 0 else None,
-            'max_drawdown': max_portfolio_drawdown,
-            'current_drawdown': current_portfolio_drawdown
-        }
-    
-    def generate_interactive_chart_data(self) -> dict:
-        """Generate all data needed for the interactive chart"""
-        symbols = self.dataset['Symbol'].tolist()
-        
-        # Calculate portfolio returns with all stocks
-        portfolio_data = self.calculate_portfolio_returns(symbols)
-        
-        # Calculate individual stock data (optimized for large datasets)
-        individual_stocks = {}
-        colors = ['#ff7f0e', '#2ca02c', '#d62728', '#9467bd', '#8c564b', '#e377c2', '#7f7f7f', '#bcbd22', '#17becf', '#aec7e8',
-                 '#ffbb78', '#98df8a', '#ff9999', '#c5b0d5', '#c49c94', '#f7b6d3', '#c7c7c7', '#dbdb8d', '#9edae5', '#ad494a']
-        
-        # Limit to manageable number for visualization (first 50 stocks for individual display)
-        display_symbols = symbols[:50] if len(symbols) > 50 else symbols
-        
-        for i, symbol in enumerate(display_symbols):
-            stock_data = self.historical_data[self.historical_data['Symbol'] == symbol].copy()
-            
-            if not stock_data.empty:
-                stock_data = stock_data.sort_index()
-                first_price = stock_data['close'].iloc[0]
-                stock_cumulative_return = ((stock_data['close'] / first_price) - 1) * 100
-                
-                individual_stocks[symbol] = {
-                    'dates': stock_data.index.strftime('%Y-%m-%d').tolist(),
-                    'returns': stock_cumulative_return.tolist(),
-                    'color': colors[i % len(colors)],
-                    'individual_return': self.get_individual_stock_return(symbol)
-                }
-        
-        # Calculate stock impacts
-        stock_impacts = self.calculate_stock_performance_impact()
-        
-        return {
-            'portfolio_data': portfolio_data,
-            'individual_stocks': individual_stocks,
-            'stock_impacts': stock_impacts,
-            'all_symbols': symbols
-        }
-    
-    def generate_report(self) -> str:
-        """Generate the complete interactive HTML report and save to file"""
-        
+
+def plotly_div(div_id: str, traces: list, layout: dict) -> str:
+    """Inline Plotly chart (plain JSON lists — no binary arrays, small and CDN-version-safe)."""
+    cfg = {'responsive': True, 'displaylogo': False}
+    return (f"<div id='{div_id}' class='chart-container' style='min-height:{layout.get('height', 400)}px'></div>"
+            f"<script>Plotly.newPlot('{div_id}',{json.dumps(traces, separators=(',', ':'))},"
+            f"{json.dumps(layout, separators=(',', ':'))},{json.dumps(cfg)});</script>")
+
+
+def _cell(v, suffix='%', dec=2, good_if_positive=True, thresholds=None, plus=False):
+    """Numeric table cell with colour class. ``thresholds`` = (bad, warn) for custom rules."""
+    rv = _r(v, dec)
+    if rv is None:
+        return {'text': '—', 'class': 'neutral'}
+    txt = f"{'+' if plus and rv > 0 else ''}{rv:.{dec}f}{suffix}"
+    if thresholds is not None:
+        bad, warn = thresholds
+        cls = 'negative' if rv >= bad else ('neutral' if rv >= warn else '')
+    elif good_if_positive is None:
+        cls = ''
+    else:
+        pos = rv > 0 if good_if_positive else rv < 0
+        cls = 'positive' if pos else ('negative' if rv != 0 else '')
+    return {'text': txt, 'class': cls}
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Data preparation
+# ──────────────────────────────────────────────────────────────────────
+def build_price_panels(historical_data: pd.DataFrame, symbols=None, lookback_days=None,
+                       fields=('close', 'high', 'low')) -> dict:
+    """Long OHLCV frame (``Symbol`` column, ``date`` column or DatetimeIndex) -> wide panels.
+
+    Returns ``{field: DataFrame(date x BASE_SYMBOL)}``. ``historical_data`` is not mutated.
+    """
+    hd = historical_data
+    if hd is None or len(hd) == 0 or 'Symbol' not in hd.columns:
+        return {f: pd.DataFrame() for f in fields}
+    if 'date' in hd.columns:
+        dates = hd['date']
+    elif 'Date' in hd.columns:
+        dates = hd['Date']
+    elif not isinstance(hd.index, pd.RangeIndex):
+        dates = hd.index.to_series(index=hd.index)
+    else:
+        raise ValueError("Historical data must have a 'date' column or DatetimeIndex")
+    dates = pd.to_datetime(pd.Series(np.asarray(dates)), errors='coerce')
+    try:
+        dates = dates.dt.tz_localize(None)
+    except (TypeError, AttributeError):
+        pass
+    long = pd.DataFrame({'date': dates.dt.normalize().values,
+                         'sym': hd['Symbol'].astype(str).map(base_symbol).values})
+    for f in fields:
+        long[f] = pd.to_numeric(hd[f], errors='coerce').values if f in hd.columns else np.nan
+    long = long.dropna(subset=['date'])
+    if symbols is not None:
+        wanted = {base_symbol(s) for s in symbols}
+        long = long[long['sym'].isin(wanted)]
+    if lookback_days is not None and len(long):
+        long = long[long['date'] >= long['date'].max() - pd.Timedelta(days=lookback_days)]
+    long = long.dropna(subset=['close'])
+    grouped = long.groupby(['date', 'sym'])[list(fields)].last()
+    panels = {}
+    for f in fields:
+        p = grouped[f].unstack('sym').sort_index()
+        p = p.where(p > 0)
+        panels[f] = p
+    return panels
+
+
+def load_benchmark_close(benchmark_data=None, symbol: str = None) -> pd.Series:
+    """Benchmark close series (DatetimeIndex). Uses ``benchmark_data`` if given, else cache."""
+    if symbol is None:
         try:
-            chart_data = self.generate_interactive_chart_data()
-            
-            # Ensure all data is JSON serializable
-            def make_json_safe(obj):
-                if isinstance(obj, dict):
-                    return {k: make_json_safe(v) for k, v in obj.items()}
-                elif isinstance(obj, list):
-                    return [make_json_safe(v) for v in obj]
-                elif isinstance(obj, np.bool_):
-                    return bool(obj)
-                elif isinstance(obj, np.integer):
-                    return int(obj)
-                elif isinstance(obj, np.floating):
-                    return float(obj)
-                elif pd.isna(obj):
-                    return None
-                else:
-                    return obj
-            
-            chart_data = make_json_safe(chart_data)
-        
+            symbol = get_config().get_setting('benchmark_settings.primary_benchmark', DEFAULT_BENCHMARK)
+        except Exception:
+            symbol = DEFAULT_BENCHMARK
+    df = benchmark_data
+    if df is None:
+        try:
+            from data_fetcher import get_stock_data_smart
+            df = get_stock_data_smart(symbol, force_update=False)
         except Exception as e:
-            return f"""
-            <html>
-            <head><title>Portfolio Drag Analysis - Error</title></head>
-            <body>
-                <h1>Portfolio Drag Analysis - Error</h1>
-                <p>Error generating chart data: {str(e)}</p>
-            </body>
-            </html>
-            """
-        
-        # Generate current timestamp
-        current_time = datetime.now().strftime('%B %d, %Y at %I:%M %p')
-        
-        nav = get_nav_bar('Drag Analysis')
-        how_it_works = get_how_it_works('How This Report Works', [
-            ('What It Shows', 'Interactive analysis identifying which stocks are dragging down your portfolio performance'),
-            ('Interactive Chart', 'Click legend items to remove/add stocks and see real-time portfolio recalculation'),
-            ('Drag Table', 'Red highlighted rows indicate stocks hurting portfolio returns; sorted by drag impact'),
-            ('Impact Analysis', '"Return Without" shows what your portfolio would return without that stock'),
-            ('Recommended Actions', 'High drag impact stocks: consider reducing position, re-evaluate thesis, or use Optimization report for rebalancing'),
+            print(f"⚠️  Benchmark {symbol} unavailable: {e}")
+            return pd.Series(dtype=float)
+    if isinstance(df, pd.Series):
+        s = df.copy()
+    elif df is None or len(df) == 0 or 'close' not in df.columns:
+        return pd.Series(dtype=float)
+    else:
+        s = df.set_index('date')['close'] if 'date' in df.columns else df['close']
+    s = pd.to_numeric(s, errors='coerce')
+    idx = pd.to_datetime(s.index, errors='coerce')
+    try:
+        idx = idx.tz_localize(None)
+    except (TypeError, AttributeError):
+        pass
+    s.index = idx.normalize()
+    s = s[~s.index.isna()].dropna()
+    s = s[s > 0]
+    return s[~s.index.duplicated(keep='last')].sort_index()
+
+
+def market_value_weights(dataset: pd.DataFrame) -> pd.Series:
+    """Current portfolio weights indexed by BASE symbol, summing to 1.
+
+    Priority: CMP x DP_Bal (live market value) -> Percentage_Allocation -> equal weight.
+    """
+    syms = dataset['Symbol'].astype(str).map(base_symbol)
+    w = None
+    if {'CMP', 'DP_Bal'}.issubset(dataset.columns):
+        mv = pd.to_numeric(dataset['CMP'], errors='coerce') * pd.to_numeric(dataset['DP_Bal'], errors='coerce')
+        if mv.fillna(0).clip(lower=0).sum() > 0:
+            w = mv.fillna(0).clip(lower=0)
+    if w is None and 'Percentage_Allocation' in dataset.columns:
+        pa = pd.to_numeric(dataset['Percentage_Allocation'], errors='coerce').fillna(0).clip(lower=0)
+        if pa.sum() > 0:
+            w = pa
+    if w is None:
+        w = pd.Series(1.0, index=dataset.index)
+    out = pd.Series(w.values, index=syms.values, dtype=float)
+    out = out.groupby(level=0).sum()
+    return out / out.sum()
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Risk math (pure functions — unit tested)
+# ──────────────────────────────────────────────────────────────────────
+def weekly_returns(closes):
+    """Friday-close weekly simple returns (Series or DataFrame)."""
+    wk = closes.resample('W-FRI').last()
+    return wk.pct_change(fill_method=None).iloc[1:]
+
+
+def beta(stock_ret: pd.Series, bench_ret: pd.Series, min_obs: int = 20) -> float:
+    """OLS beta = Cov(r_i, r_m) / Var(r_m) on aligned observations."""
+    df = pd.concat([stock_ret, bench_ret], axis=1, join='inner').dropna()
+    if len(df) < min_obs:
+        return np.nan
+    x, y = df.iloc[:, 1].values, df.iloc[:, 0].values
+    vx = np.var(x, ddof=1)
+    return float(np.cov(y, x, ddof=1)[0, 1] / vx) if vx > 0 else np.nan
+
+
+def downside_beta(stock_ret: pd.Series, bench_ret: pd.Series, min_obs: int = 8) -> float:
+    """Beta measured only on periods when the benchmark fell (downside capture of risk)."""
+    df = pd.concat([stock_ret, bench_ret], axis=1, join='inner').dropna()
+    df = df[df.iloc[:, 1] < 0]
+    if len(df) < min_obs:
+        return np.nan
+    x, y = df.iloc[:, 1].values, df.iloc[:, 0].values
+    vx = np.var(x, ddof=1)
+    return float(np.cov(y, x, ddof=1)[0, 1] / vx) if vx > 0 else np.nan
+
+
+def realized_vol(returns, window: int):
+    """Annualised volatility (%) of the last ``window`` daily returns (Series or DataFrame)."""
+    tail = returns.iloc[-window:]
+    return tail.std(ddof=1) * np.sqrt(TRADING_DAYS) * 100
+
+
+def atr_pct(high: pd.DataFrame, low: pd.DataFrame, close: pd.DataFrame, period: int = 14) -> pd.Series:
+    """Wilder ATR(14) as % of last close, per column."""
+    prev = close.shift(1)
+    tr = pd.concat([(high - low).stack(), (high - prev).abs().stack(), (low - prev).abs().stack()],
+                   axis=1).max(axis=1).unstack()
+    tr = tr.reindex(index=close.index, columns=close.columns)
+    atr = tr.ewm(alpha=1 / period, adjust=False).mean()
+    last_close = close.ffill().iloc[-1]
+    return atr.ffill().iloc[-1] / last_close * 100
+
+
+def shrink_covariance(returns: pd.DataFrame, min_periods: int = 60, delta: float = None):
+    """Constant-correlation shrinkage of the pairwise sample covariance (daily units).
+
+    Shrinks the correlation matrix toward its average off-diagonal correlation (keeping
+    each asset's own variance), then clips eigenvalues to guarantee a PSD matrix.
+
+    Returns:
+        (cov DataFrame, shrinkage intensity used)
+    """
+    cols = list(returns.columns)
+    n = len(cols)
+    if n == 0:
+        return pd.DataFrame(), 0.0
+    S = returns.cov(min_periods=min_periods).values.astype(float)
+    var = np.diag(S).copy()
+    fallback = np.nanmedian(var[var > 0]) if np.any(var > 0) else 1e-4
+    var = np.where(np.isfinite(var) & (var > 0), var, fallback)
+    sd = np.sqrt(var)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        C = S / np.outer(sd, sd)
+    C = np.clip(C, -1, 1)
+    off = ~np.eye(n, dtype=bool)
+    finite_off = C[off & np.isfinite(C)]
+    rbar = float(np.mean(finite_off)) if finite_off.size else 0.0
+    C = np.where(np.isfinite(C), C, rbar)
+    np.fill_diagonal(C, 1.0)
+    if delta is None:
+        t = int(returns.notna().any(axis=1).sum())
+        delta = float(np.clip(n / (n + max(t, 1)), 0.1, 0.8)) if n > 1 else 0.0
+    target = np.full((n, n), rbar)
+    np.fill_diagonal(target, 1.0)
+    Cs = (1 - delta) * C + delta * target
+    Cs = (Cs + Cs.T) / 2
+    vals, vecs = np.linalg.eigh(Cs)
+    if vals.min() < 1e-8:
+        vals = np.clip(vals, 1e-8, None)
+        Cs = vecs @ np.diag(vals) @ vecs.T
+        d = np.sqrt(np.diag(Cs))
+        Cs = Cs / np.outer(d, d)
+    cov = Cs * np.outer(sd, sd)
+    return pd.DataFrame(cov, index=cols, columns=cols), float(delta)
+
+
+def risk_contributions(weights, cov):
+    """Euler risk decomposition.
+
+    Args:
+        weights: 1-D array of portfolio weights.
+        cov: covariance matrix (any consistent units).
+    Returns:
+        (sigma_p, rc) where ``rc_i = w_i (Σw)_i / σ_p`` and ``rc.sum() == σ_p``.
+    """
+    w = np.asarray(weights, dtype=float)
+    S = np.asarray(cov, dtype=float)
+    sw = S @ w
+    var = float(w @ sw)
+    if var <= 0:
+        return 0.0, np.zeros_like(w)
+    sigma = np.sqrt(var)
+    return sigma, w * sw / sigma
+
+
+def portfolio_return_series(returns: pd.DataFrame, weights: pd.Series) -> pd.Series:
+    """Constant-weight (daily rebalanced) portfolio returns, renormalised over available names."""
+    w = weights.reindex(returns.columns).fillna(0).values
+    R = returns.values
+    M = np.isfinite(R)
+    R0 = np.where(M, R, 0.0)
+    num = R0 @ w
+    den = M.astype(float) @ w
+    with np.errstate(invalid='ignore', divide='ignore'):
+        rp = np.where(den > 0, num / den, np.nan)
+    return pd.Series(rp, index=returns.index).dropna()
+
+
+def leave_one_out_impact(returns: pd.DataFrame, weights: pd.Series) -> pd.Series:
+    """Cumulative-return change (percentage points) from removing each holding.
+
+    Positive => the portfolio would have done better without the stock (a drag).
+    Remaining weights are renormalised each day, consistent with
+    :func:`portfolio_return_series`.
+    """
+    if returns.empty:
+        return pd.Series(dtype=float)
+    w = weights.reindex(returns.columns).fillna(0).values
+    R = returns.values
+    M = np.isfinite(R)
+    R0 = np.where(M, R, 0.0)
+    num = R0 @ w
+    den = M.astype(float) @ w
+    with np.errstate(invalid='ignore', divide='ignore'):
+        rp = np.where(den > 0, num / den, 0.0)
+        num_loo = num[:, None] - R0 * w
+        den_loo = den[:, None] - M * w
+        r_loo = np.where(den_loo > 1e-12, num_loo / den_loo, 0.0)
+    cum_all = np.prod(1 + rp) - 1
+    cum_loo = np.prod(1 + r_loo, axis=0) - 1
+    return pd.Series((cum_loo - cum_all) * 100, index=returns.columns)
+
+
+def drawdown_stats(close: pd.Series) -> dict:
+    """Max/current drawdown (%) and days since peak for a price series."""
+    s = close.dropna()
+    if len(s) < 2:
+        return {'max_drawdown': np.nan, 'current_drawdown': np.nan, 'days_since_peak': 0}
+    peak = s.cummax()
+    dd = (s / peak - 1) * 100
+    last_peak_date = s.index[int(np.argmax(s.values))]
+    cur = float(dd.iloc[-1])
+    return {
+        'max_drawdown': float(dd.min()),
+        'current_drawdown': cur,
+        'days_since_peak': int((s.index[-1] - last_peak_date).days) if cur < -0.1 else 0,
+    }
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Core computation
+# ──────────────────────────────────────────────────────────────────────
+def compute_risk_table(dataset: pd.DataFrame, historical_data: pd.DataFrame = None,
+                       benchmark_close: pd.Series = None, panels: dict = None):
+    """Per-stock risk/drag table + portfolio-level summary for the current holdings.
+
+    Returns:
+        (DataFrame indexed by BASE symbol, dict of portfolio metrics, dict of series for charts)
+    """
+    weights_all = market_value_weights(dataset)
+    if panels is None:
+        panels = build_price_panels(historical_data, symbols=dataset['Symbol'], lookback_days=400)
+    closes = panels['close']
+    syms = [s for s in weights_all.index if s in closes.columns and closes[s].notna().sum() >= 2]
+    closes = closes[syms]
+    weights = weights_all.reindex(syms).fillna(0)
+    weights = weights / weights.sum() if weights.sum() > 0 else weights
+    rets_all = closes.pct_change(fill_method=None).iloc[1:]
+    rets_1y = rets_all.iloc[-TRADING_DAYS:]
+    rets_3m = rets_all.iloc[-63:]
+    closes_1y = closes.loc[rets_1y.index[0]:] if len(rets_1y) else closes
+
+    bench = benchmark_close if benchmark_close is not None else pd.Series(dtype=float)
+    bench_w = weekly_returns(bench.loc[closes.index.min():]) if len(bench) else pd.Series(dtype=float)
+    stock_w = weekly_returns(closes).iloc[-52:]
+    bench_w = bench_w.reindex(stock_w.index) if len(bench_w) else bench_w
+
+    cov, delta = shrink_covariance(rets_1y)
+    sigma_d, rc = risk_contributions(weights.values, cov.values) if len(syms) else (0.0, np.array([]))
+    sigma_ann = sigma_d * np.sqrt(TRADING_DAYS) * 100
+    rc_pct = rc / sigma_d * 100 if sigma_d > 0 else np.zeros_like(rc)
+    asset_vol = np.sqrt(np.diag(cov.values)) * np.sqrt(TRADING_DAYS) * 100 if len(syms) else np.array([])
+
+    port_1y = portfolio_return_series(rets_1y, weights)
+    loo_1y = leave_one_out_impact(rets_1y, weights)
+    loo_3m = leave_one_out_impact(rets_3m, weights)
+    vol20 = realized_vol(rets_all, 20)
+    vol60 = realized_vol(rets_all, 60)
+    atr = atr_pct(panels['high'][syms], panels['low'][syms], closes) if 'high' in panels else pd.Series(dtype=float)
+
+    ds = dataset.assign(_b=dataset['Symbol'].astype(str).map(base_symbol)).drop_duplicates('_b').set_index('_b')
+    rows = []
+    for i, s in enumerate(syms):
+        c1 = closes_1y[s].dropna()
+        dd = drawdown_stats(c1)
+        ret_1y = (c1.iloc[-1] / c1.iloc[0] - 1) * 100 if len(c1) > 1 else np.nan
+        c3 = closes[s].loc[rets_3m.index[0]:].dropna() if len(rets_3m) else c1
+        ret_3m = (c3.iloc[-1] / c3.iloc[0] - 1) * 100 if len(c3) > 1 else np.nan
+        b = beta(stock_w[s], bench_w) if len(bench_w) else np.nan
+        db = downside_beta(stock_w[s], bench_w) if len(bench_w) else np.nan
+        info = ds.loc[s] if s in ds.index else {}
+        rows.append({
+            'symbol': s,
+            'weight_pct': weights[s] * 100,
+            'return_1y': ret_1y,
+            'return_3m': ret_3m,
+            'contrib_1y': weights[s] * ret_1y if np.isfinite(ret_1y) else np.nan,
+            'loo_impact_1y': loo_1y.get(s, np.nan),
+            'loo_impact_3m': loo_3m.get(s, np.nan),
+            'beta': b,
+            'downside_beta': db,
+            'vol_20d': vol20.get(s, np.nan),
+            'vol_60d': vol60.get(s, np.nan),
+            'vol_1y': asset_vol[i],
+            'atr_pct': atr.get(s, np.nan),
+            'max_drawdown': dd['max_drawdown'],
+            'current_drawdown': dd['current_drawdown'],
+            'days_since_peak': dd['days_since_peak'],
+            'from_52w_high': pd.to_numeric(info.get('52wHCh%', np.nan), errors='coerce') if len(info) else np.nan,
+            'from_52w_low': pd.to_numeric(info.get('52wLCh%', np.nan), errors='coerce') if len(info) else np.nan,
+            'pnl_pct': pd.to_numeric(info.get('Profit_Loss_Pct', np.nan), errors='coerce') if len(info) else np.nan,
+            'mctr': rc[i] * np.sqrt(TRADING_DAYS) * 100,       # contribution to annual vol, % points
+            'risk_contrib_pct': rc_pct[i],
+        })
+    df = pd.DataFrame(rows).set_index('symbol') if rows else pd.DataFrame()
+    if df.empty:
+        return df, {'n': 0}, {}
+
+    df['risk_to_weight'] = np.where(df['weight_pct'] > 0, df['risk_contrib_pct'] / df['weight_pct'], np.nan)
+    top_risk = set(df['risk_contrib_pct'].nlargest(min(10, len(df))).index)
+
+    def tags_for(s, r):
+        t = []
+        if r['loo_impact_1y'] > 0.05:
+            t.append('drag')
+        if s in top_risk:
+            t.append('top-risk')
+        if r['risk_to_weight'] >= 1.5 and r['risk_contrib_pct'] >= 0.5:
+            t.append('high-risk')
+        if r['risk_to_weight'] < 0.6:
+            t.append('diversifier')
+        if r['beta'] >= 1.3:
+            t.append('high-beta')
+        if r['current_drawdown'] <= -35:
+            t.append('deep-dd')
+        return t
+    df['tags'] = [tags_for(s, r) for s, r in df.iterrows()]
+
+    # Portfolio-level metrics
+    cum = (1 + port_1y).cumprod()
+    pdd = (cum / cum.cummax() - 1) * 100
+    port_week = (1 + port_1y).resample('W-FRI').prod() - 1
+    port_week = port_week.iloc[1:] if len(port_week) > 2 else port_week  # first bucket is partial
+    p_beta = beta(port_week, bench_w.reindex(port_week.index)) if len(bench_w) else np.nan
+    bench_1y = bench.loc[port_1y.index[0]:] if len(bench) and len(port_1y) else pd.Series(dtype=float)
+    bench_ret = (bench_1y.iloc[-1] / bench_1y.iloc[0] - 1) * 100 if len(bench_1y) > 1 else np.nan
+    mv_total = float((pd.to_numeric(dataset.get('CMP'), errors='coerce') *
+                      pd.to_numeric(dataset.get('DP_Bal'), errors='coerce')).sum()) \
+        if {'CMP', 'DP_Bal'}.issubset(dataset.columns) else np.nan
+    rc_sorted = df['risk_contrib_pct'].sort_values(ascending=False)
+    rc_share = df['risk_contrib_pct'].clip(lower=0) / 100
+    port = {
+        'n': len(df),
+        'n_missing': int(len(weights_all) - len(syms)),
+        'vol_ann': sigma_ann,
+        'vol_realized': port_1y.std(ddof=1) * np.sqrt(TRADING_DAYS) * 100 if len(port_1y) > 2 else np.nan,
+        'vol_20d': port_1y.iloc[-20:].std(ddof=1) * np.sqrt(TRADING_DAYS) * 100 if len(port_1y) > 20 else np.nan,
+        'beta': p_beta,
+        'beta_weighted': float(np.nansum(df['beta'] * df['weight_pct'] / 100) /
+                               max(df.loc[df['beta'].notna(), 'weight_pct'].sum() / 100, 1e-9)),
+        'return_1y': (cum.iloc[-1] - 1) * 100 if len(cum) else np.nan,
+        'bench_return_1y': bench_ret,
+        'max_drawdown': float(pdd.min()) if len(pdd) else np.nan,
+        'current_drawdown': float(pdd.iloc[-1]) if len(pdd) else np.nan,
+        'diversification_ratio': float((weights.values * asset_vol).sum() / sigma_ann) if sigma_ann > 0 else np.nan,
+        'effective_bets': float(1 / (rc_share ** 2).sum()) if (rc_share ** 2).sum() > 0 else np.nan,
+        'top_risk': list(rc_sorted.index[:5]),
+        'top5_risk_pct': float(rc_sorted.iloc[:5].sum()),
+        'top5_weight_pct': float(df.loc[rc_sorted.index[:5], 'weight_pct'].sum()),
+        'var_95_1d': 1.645 * sigma_d * 100,
+        'market_value': mv_total,
+        'shrinkage': delta,
+        'n_drag': int(sum('drag' in t for t in df['tags'])),
+        'as_of': closes.index.max().strftime('%Y-%m-%d'),
+    }
+    series = {'port_cum': (cum - 1) * 100, 'port_dd': pdd,
+              'bench_cum': (bench_1y / bench_1y.iloc[0] - 1) * 100 if len(bench_1y) > 1 else pd.Series(dtype=float)}
+    return df, port, series
+
+
+def get_risk_metrics(comprehensive_dataset: pd.DataFrame, historical_data: pd.DataFrame,
+                     benchmark_data=None) -> dict:
+    """Per-symbol forward risk metrics for cross-report tagging (e.g. Action Center).
+
+    Args:
+        comprehensive_dataset: portfolio dataset (``Symbol``, ``CMP``, ``DP_Bal`` ...).
+        historical_data: long OHLCV frame with ``Symbol`` (+ ``date``) as used by the pipeline.
+        benchmark_data: optional benchmark OHLCV DataFrame/Series; loaded from cache if None.
+
+    Returns:
+        ``{BASE_SYMBOL: {'beta', 'downside_beta', 'risk_contrib_pct', 'mctr', 'weight_pct',
+        'risk_to_weight', 'vol_20d', 'vol_60d', 'atr_pct', 'current_drawdown',
+        'loo_impact_1y', 'is_top_risk', 'tags'}}`` (floats rounded, NaN -> None).
+    """
+    df, _, _ = compute_risk_table(comprehensive_dataset, historical_data, load_benchmark_close(benchmark_data))
+    return _risk_dict(df)
+
+
+def _risk_dict(df: pd.DataFrame) -> dict:
+    keys = ['beta', 'downside_beta', 'risk_contrib_pct', 'mctr', 'weight_pct', 'risk_to_weight',
+            'vol_20d', 'vol_60d', 'atr_pct', 'current_drawdown', 'loo_impact_1y']
+    out = {}
+    for s, r in df.iterrows():
+        d = {k: _r(r[k], 3) for k in keys}
+        d['tags'] = list(r['tags'])
+        d['is_top_risk'] = 'top-risk' in r['tags']
+        out[s] = d
+    return out
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Report
+# ──────────────────────────────────────────────────────────────────────
+class PortfolioDragAnalyzer:
+    """Leave-one-out drag + forward risk-contribution report for the current portfolio."""
+
+    def __init__(self, comprehensive_dataset: pd.DataFrame, historical_data: pd.DataFrame,
+                 benchmark_data=None):
+        self.dataset = comprehensive_dataset  # read-only reference
+        self.config = get_config()
+        self.benchmark_symbol = self.config.get_setting('benchmark_settings.primary_benchmark', DEFAULT_BENCHMARK)
+        self.benchmark_name = self.config.get_setting('benchmark_settings.benchmark_name', 'NIFTY 500')
+        # Wide panels for ~400 calendar days only (no full copy of historical_data)
+        self.panels = build_price_panels(historical_data, symbols=comprehensive_dataset['Symbol'], lookback_days=400)
+        self.benchmark_close = load_benchmark_close(benchmark_data, self.benchmark_symbol)
+        self._cache = None
+
+    def analyze(self):
+        if self._cache is None:
+            self._cache = compute_risk_table(self.dataset, benchmark_close=self.benchmark_close, panels=self.panels)
+        return self._cache
+
+    def get_risk_metrics(self) -> dict:
+        """Same output as module-level :func:`get_risk_metrics` without recomputation."""
+        return _risk_dict(self.analyze()[0])
+
+    def calculate_stock_performance_impact(self) -> dict:
+        """Backward-compatible dict view: {BASE: {'impact', 'is_dragger', ...}}."""
+        df = self.analyze()[0]
+        return {s: {'impact': _r(r['loo_impact_1y']), 'is_dragger': bool(r['loo_impact_1y'] > 0.05),
+                    'individual_return': _r(r['return_1y']), 'max_drawdown': _r(r['max_drawdown']),
+                    'current_drawdown': _r(r['current_drawdown']), 'from_52w_high': _r(r['from_52w_high']),
+                    'from_52w_low': _r(r['from_52w_low']), 'drawdown_duration': int(r['days_since_peak'])}
+                for s, r in df.iterrows()}
+
+    # ── HTML pieces ──
+    @staticmethod
+    def _tags_html(tags):
+        return ''.join(tag_pill(TAG_STYLE[t][0], TAG_STYLE[t][1]) for t in tags if t in TAG_STYLE)
+
+    def _filter_bar(self, df, target):
+        counts = {k: int(sum(k in t for t in df['tags'])) for k in TAG_STYLE}
+        chips = [(k, v[0], counts[k], v[1]) for k, v in TAG_STYLE.items() if counts[k]]
+        return render_filter_bar(target, [('Tags', chips)])
+
+    def _row_attrs(self, df):
+        return [{'data-tags': ' '.join(t), 'data-sym': s} for s, t in zip(df.index, df['tags'])]
+
+    def _overview_tab(self, df, port, series):
+        traces, bname = [], self.benchmark_name
+        pc, bc, pdd = series.get('port_cum'), series.get('bench_cum'), series.get('port_dd')
+        if pc is not None and len(pc):
+            x = pc.index.strftime('%Y-%m-%d').tolist()
+            traces.append(dict(type='scatter', mode='lines', name='Portfolio (current weights)', x=x,
+                               y=_rl(pc.values), line=dict(color='#58a6ff', width=2.5)))
+            if bc is not None and len(bc):
+                traces.append(dict(type='scatter', mode='lines', name=bname, x=bc.index.strftime('%Y-%m-%d').tolist(),
+                                   y=_rl(bc.values), line=dict(color='#8b949e', width=1.5, dash='dash')))
+            traces.append(dict(type='scatter', mode='lines', name='Drawdown', x=x, y=_rl(pdd.values), yaxis='y2',
+                               fill='tozeroy', line=dict(color='#f85149', width=1), fillcolor='rgba(248,81,73,0.25)'))
+        layout = dark_layout(460, title=dict(text=f'1Y return of the current portfolio vs {bname}', font=dict(size=14)),
+                             yaxis=dict(title='Cumulative %', domain=[0.32, 1]),
+                             yaxis2=dict(title='DD %', domain=[0, 0.24], gridcolor='#21262d', **SPIKE),
+                             legend=dict(orientation='h', y=1.08, x=0))
+        chart = plotly_div('drag-overview-chart', traces, layout) if traces else '<p>No price history.</p>'
+
+        top = df.sort_values('risk_contrib_pct', ascending=False).head(5)
+        worst = df.sort_values('loo_impact_1y', ascending=False).head(3)
+        hb = df[df['tags'].map(lambda t: 'deep-dd' in t and 'top-risk' in t)]
+        fall_amt = port['beta'] * 0.10 * port['market_value'] if np.isfinite(port.get('beta', np.nan)) and np.isfinite(port['market_value']) else np.nan
+        tips = [
+            f"<b>Risk concentration:</b> top 5 names carry <b>{port['top5_risk_pct']:.1f}%</b> of portfolio risk on "
+            f"{port['top5_weight_pct']:.1f}% of capital — {', '.join(symbol_link(s) for s in top.index)}.",
+            f"<b>Biggest 1Y drags</b> (portfolio would be higher without them): "
+            + ', '.join(f"{symbol_link(s)} (+{r['loo_impact_1y']:.2f} pp)" for s, r in worst.iterrows() if r['loo_impact_1y'] > 0) + '.',
+        ]
+        if np.isfinite(fall_amt):
+            tips.append(f"<b>Market sensitivity:</b> β {port['beta']:.2f} → a 10% fall in {bname} implies ≈ "
+                        f"{port['beta']*10:.1f}% (≈ ₹{fall_amt/1e5:,.1f} L) portfolio loss.")
+        if len(hb):
+            tips.append("<b>Review stops:</b> top risk contributors already in deep drawdown — "
+                        + ', '.join(symbol_link(s) for s in hb.index) + '.')
+        tips.append(f"<b>Diversification ratio</b> {port['diversification_ratio']:.2f} (≥1.5 is well diversified); "
+                    f"effective independent risk bets ≈ {port['effective_bets']:.0f} of {port['n']} holdings.")
+        return chart + "<div class='section'><h3>Key insights</h3><ul style='padding-left:20px'>" + \
+            ''.join(f'<li>{t}</li>' for t in tips) + '</ul></div>'
+
+    def _drag_tab(self, df):
+        d = df.sort_values('loo_impact_1y', ascending=False)
+        sel = pd.concat([d.head(12), d.tail(12)])
+        sel = sel[~sel.index.duplicated()].sort_values('loo_impact_1y')
+        traces = [dict(type='bar', orientation='h', y=list(sel.index), x=_rl(sel['loo_impact_1y']),
+                       marker=dict(color=['#f85149' if v > 0 else '#3fb950' for v in sel['loo_impact_1y']]),
+                       hovertemplate='%{y}: %{x:.2f} pp if removed<extra></extra>')]
+        layout = dark_layout(max(380, 16 * len(sel)), title=dict(text='Leave-one-out impact on 1Y return (pp) — red = drag', font=dict(size=14)),
+                             margin=dict(l=110), yaxis=dict(automargin=True, tickfont=dict(size=10)))
+        cols = ['Symbol', 'Weight', '1Y Ret', '3M Ret', 'Contrib 1Y', 'Impact 1Y (pp)', 'Impact 3M (pp)', 'P&L', 'Tags']
+        rows = [[{'text': symbol_link(s), 'html': True}, _cell(r['weight_pct'], good_if_positive=None),
+                 _cell(r['return_1y']), _cell(r['return_3m']), _cell(r['contrib_1y'], suffix=' pp'),
+                 _cell(r['loo_impact_1y'], suffix='', good_if_positive=False, plus=True),
+                 _cell(r['loo_impact_3m'], suffix='', good_if_positive=False, plus=True), _cell(r['pnl_pct'], dec=1),
+                 {'text': self._tags_html(r['tags']), 'html': True}] for s, r in d.iterrows()]
+        return (plotly_div('drag-bar', traces, layout) + self._filter_bar(d, 'tbl-drag')
+                + render_table(cols, rows, table_id='tbl-drag', row_attrs=self._row_attrs(d)))
+
+    def _drawdown_tab(self, df):
+        d = df.sort_values('current_drawdown')
+        cols = ['Symbol', 'Weight', 'Current DD', 'Max DD 1Y', 'Days since peak', 'From 52W High',
+                'From 52W Low', 'Vol 20d', 'Vol 60d', 'ATR %']
+        rows = [[{'text': symbol_link(s), 'html': True}, _cell(r['weight_pct'], good_if_positive=None),
+                 _cell(r['current_drawdown'], thresholds=None, good_if_positive=True),
+                 _cell(r['max_drawdown']), {'text': int(r['days_since_peak'])},
+                 _cell(r['from_52w_high']), _cell(r['from_52w_low']),
+                 _cell(r['vol_20d'], dec=1, thresholds=(50, 35)), _cell(r['vol_60d'], dec=1, thresholds=(50, 35)),
+                 _cell(r['atr_pct'], thresholds=(4, 2.5))] for s, r in d.iterrows()]
+        return self._filter_bar(d, 'tbl-dd') + render_table(cols, rows, table_id='tbl-dd', row_attrs=self._row_attrs(d))
+
+    def _risk_tab(self, df, port):
+        d = df.sort_values('risk_contrib_pct', ascending=False)
+        top = d.head(20).iloc[::-1]
+        traces = [dict(type='bar', orientation='h', name='Weight %', y=list(top.index), x=_rl(top['weight_pct']),
+                       marker=dict(color='#58a6ff')),
+                  dict(type='bar', orientation='h', name='Risk contribution %', y=list(top.index),
+                       x=_rl(top['risk_contrib_pct']), marker=dict(color='#f0883e'))]
+        layout = dark_layout(max(420, 22 * len(top)), barmode='group',
+                             title=dict(text='Top 20 risk contributors: share of risk vs share of capital', font=dict(size=14)),
+                             margin=dict(l=110), legend=dict(orientation='h', y=1.06, x=0))
+        cols = ['Symbol', 'Weight', 'Risk Contrib', 'Risk/Weight', 'MCTR (pp vol)', 'Beta', 'Downside β',
+                'Vol 60d', 'Vol 1Y', 'Tags']
+        rows = [[{'text': symbol_link(s), 'html': True}, _cell(r['weight_pct'], good_if_positive=None),
+                 _cell(r['risk_contrib_pct'], good_if_positive=None),
+                 _cell(r['risk_to_weight'], suffix='x', thresholds=(1.5, 1.2)),
+                 _cell(r['mctr'], suffix='', dec=3, good_if_positive=None),
+                 _cell(r['beta'], suffix='', thresholds=(1.3, 1.0)), _cell(r['downside_beta'], suffix='', thresholds=(1.3, 1.0)),
+                 _cell(r['vol_60d'], dec=1, thresholds=(50, 35)), _cell(r['vol_1y'], dec=1, thresholds=(50, 35)),
+                 {'text': self._tags_html(r['tags']), 'html': True}] for s, r in d.iterrows()]
+        note = (f"<div class='methodology'>σ<sub>p</sub> = {port['vol_ann']:.2f}% (annualised, shrunk covariance, "
+                f"intensity {port['shrinkage']:.2f}). Risk contributions sum to 100% of σ<sub>p</sub>; "
+                f"Risk/Weight &gt; 1.5x = the stock adds more risk than its capital share.</div>")
+        return (plotly_div('risk-bar', traces, layout) + note + self._filter_bar(d, 'tbl-risk')
+                + render_table(cols, rows, table_id='tbl-risk', row_attrs=self._row_attrs(d)))
+
+    def _guide_tab(self):
+        return get_how_it_works('How This Report Works', [
+            ('Weights', 'Current market value (CMP × quantity). History is replayed with these weights, so results describe the portfolio you hold today.'),
+            ('Leave-one-out impact', 'Portfolio 1Y/3M return without the stock minus with it (pp). Positive = drag. Short-term (3M) drags that are also top risk contributors are the first trim candidates.'),
+            ('Risk contribution (MCTR)', 'w<sub>i</sub>·(Σw)<sub>i</sub>/σ<sub>p</sub> — each holding\'s share of portfolio volatility. This is the forward-looking “where will the next loss come from” metric.'),
+            ('Beta / Downside β', f'Weekly returns, last 52 weeks vs {self.benchmark_name}. Downside β uses only weeks the index fell.'),
+            ('Volatility / ATR%', 'Realised 20d/60d annualised volatility (√252) and Wilder ATR(14) as % of price — use ATR% to size stops (e.g. 2–3× ATR).'),
+            ('Diversification ratio', 'Σ w·σ / σ<sub>p</sub>. 1.0 = no diversification benefit; higher is better. Effective bets = 1/Σ(risk share²).'),
+            ('Tags', 'Drag: 1Y leave-one-out impact &gt; +0.05 pp · Top risk: 10 largest risk contributors · Risk &gt; weight: risk share ≥1.5× capital share · Diversifier: &lt;0.6× · High beta: β ≥1.3 · Deep drawdown: ≥35% below 1Y peak.'),
+            ('Actions', 'Trim names tagged Top risk + Drag + Deep drawdown; prefer adding Diversifiers; check the Optimization report for target weights.'),
         ])
 
-        html_content = f"""
-<!DOCTYPE html>
+    def generate_report(self, output_dir: str = 'reports') -> str:
+        """Generate the HTML report and return its filename."""
+        df, port, series = self.analyze()
+        nav = get_nav_bar('Drag & Risk Analysis')
+        now = datetime.now().strftime('%B %d, %Y at %I:%M %p')
+        if df.empty:
+            body = "<div class='section'><p>No price history available for the current holdings.</p></div>"
+        else:
+            def f(v, suf='%', dec=2):
+                return f"{v:.{dec}f}{suf}" if v is not None and np.isfinite(v) else '—'
+            alpha = port['return_1y'] - port['bench_return_1y'] if np.isfinite(port['bench_return_1y']) else np.nan
+            kpis = render_kpis([
+                ('Portfolio vol (ann.)', f(port['vol_ann']), f"20d realised {f(port['vol_20d'])}", '#d29922', '?tab=drag:risk-contribution'),
+                (f'Beta vs {self.benchmark_name}', f(port['beta'], '', 2), f"Σwβ {f(port['beta_weighted'], '', 2)} · weekly 52w",
+                 '#a371f7' if port['beta'] < 1.2 else '#f85149'),
+                ('1Y return', f(port['return_1y']), f"{self.benchmark_name} {f(port['bench_return_1y'])} · α {f(alpha)}",
+                 '#3fb950' if port['return_1y'] >= 0 else '#f85149', '?tab=drag:overview'),
+                ('Max drawdown 1Y', f(port['max_drawdown']), f"current {f(port['current_drawdown'])}", '#f85149', '?tab=drag:drawdowns'),
+                ('Top risk contributors', ', '.join(port['top_risk'][:3]), f"top 5 = {f(port['top5_risk_pct'], '%', 1)} of risk",
+                 '#f0883e', '?tab=drag:risk-contribution'),
+                ('Diversification ratio', f(port['diversification_ratio'], '', 2), f"≈{f(port['effective_bets'], '', 0)} effective bets",
+                 '#58a6ff'),
+                ('Draggers (1Y)', str(port['n_drag']), f"of {port['n']} holdings", '#f85149', '?tab=drag:drag-ranking'),
+                ('1-day VaR 95%', f(port['var_95_1d']), 'parametric, shrunk Σ', '#ff7b72'),
+            ])
+            tabs = render_tabs('drag', [
+                ('Overview', self._overview_tab(df, port, series)),
+                ('Drag ranking', self._drag_tab(df), port['n_drag'], '#f85149'),
+                ('Drawdowns', self._drawdown_tab(df), int(sum('deep-dd' in t for t in df['tags'])), '#ff7b72'),
+                ('Risk contribution', self._risk_tab(df, port), int(sum('top-risk' in t for t in df['tags'])), '#f0883e'),
+                ('Guide', self._guide_tab()),
+            ])
+            missing = (f" · {port['n_missing']} holdings without price history excluded" if port['n_missing'] else '')
+            body = kpis + tabs
+            now += f" · data as of {port['as_of']}{missing}"
+        html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Portfolio Drag Analysis - Interactive Stock Impact</title>
-    <script src="https://cdn.plot.ly/plotly-latest.min.js"></script>
-    <style>{get_base_css()}
-        .metric-card {{ background:#161b22; border:1px solid #30363d; padding:15px; border-radius:8px; text-align:center; }}
-        .metric-label {{ font-size:0.85em; color:#8b949e; margin-bottom:5px; }}
-        .metric-value {{ font-size:1.6em; font-weight:bold; }}
-        .performance-grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px; margin:20px 0; }}
-        .dragger-row {{ background:rgba(248,81,73,0.1); }}
-        .chart-container {{ margin:20px 0; border-radius:8px; overflow-x:auto; }}
-    </style>
-    <script>{get_sortable_table_js()}</script>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Portfolio Drag &amp; Risk Contribution</title>
+<script src="{PLOTLY_CDN}"></script>
+<style>{get_base_css()}</style>
+<script>{get_sortable_table_js()}</script>
 </head>
 <body>
 {nav}
 <div class="container">
-    <h1>🎯 Portfolio Drag Analysis</h1>
-    <p class="subtitle">Interactive Stock Impact Analysis — Generated on {current_time}</p>
-
-{how_it_works}
-            <div class="section">
-                <h3>🔍 How to Use This Large Portfolio Analysis</h3>
-                <ul>
-                    <li><strong>Chart displays first 50 stocks</strong> individually (all {len(chart_data['all_symbols'])} stocks included in portfolio calculation)</li>
-                    <li><strong>Click legend items</strong> to hide/show stocks and see real-time portfolio recalculation</li>
-                    <li><strong>Table below shows all stocks</strong> with impact analysis and drag identification</li>
-                    <li><strong>Red highlighted rows</strong> are potential draggers that hurt portfolio performance</li>
-                </ul>
-            </div>
-            
-            <div id="performance-summary">
-                <h3>📊 Current Portfolio Performance</h3>
-                <div class="performance-grid">
-                    <div class="metric-card">
-                        <div class="metric-label">Current Return</div>
-                        <div class="metric-value" id="current-return">{chart_data['portfolio_data']['current_return']}%</div>
-                    </div>
-                    <div class="metric-card">
-                        <div class="metric-label">Max Return</div>
-                        <div class="metric-value positive" id="max-return">{chart_data['portfolio_data']['max_return']}%</div>
-                    </div>
-                    <div class="metric-card">
-                        <div class="metric-label">Min Return</div>
-                        <div class="metric-value negative" id="min-return">{chart_data['portfolio_data']['min_return']}%</div>
-                    </div>
-                    <div class="metric-card">
-                        <div class="metric-label">Volatility</div>
-                        <div class="metric-value neutral" id="volatility">{chart_data['portfolio_data']['volatility']}%</div>
-                    </div>
-                    <div class="metric-card">
-                        <div class="metric-label">Max Drawdown</div>
-                        <div class="metric-value negative" id="max-drawdown">{chart_data['portfolio_data']['max_drawdown']}%</div>
-                    </div>
-                    <div class="metric-card">
-                        <div class="metric-label">Current Drawdown</div>
-                        <div class="metric-value negative" id="current-drawdown">{chart_data['portfolio_data']['current_drawdown']}%</div>
-                    </div>
-                    <div class="metric-card">
-                        <div class="metric-label">Active Stocks</div>
-                        <div class="metric-value neutral" id="active-stocks">{len(chart_data['all_symbols'])}</div>
-                    </div>
-                </div>
-            </div>
-            
-            <div class="chart-container">
-                <div id="portfolio-chart"></div>
-            </div>
-            
-            <div class="section">
-                <h3>🚫 Stock Impact Analysis - All {len(chart_data['all_symbols'])} Stocks</h3>
-                <div class="methodology">
-                    <strong>📊 Portfolio Overview:</strong> 
-                    {len([s for s in chart_data['stock_impacts'].values() if s.get('is_dragger', False)])} potential draggers identified out of {len(chart_data['all_symbols'])} stocks.
-                    Chart shows first 50 stocks for visualization clarity.
-                </div>
-                <p class="sort-hint">Click any column header to sort</p>
-                <div class="table-wrapper">
-                <table>
-                    <thead>
-                        <tr>
-                            <th onclick="sortTable(this)">Stock Symbol</th>
-                            <th onclick="sortTable(this)">Individual Return</th>
-                            <th onclick="sortTable(this)">Portfolio Impact</th>
-                            <th onclick="sortTable(this)">Max Drawdown</th>
-                            <th onclick="sortTable(this)">Current Drawdown</th>
-                            <th onclick="sortTable(this)">From 52W High</th>
-                            <th onclick="sortTable(this)">From 52W Low</th>
-                            <th onclick="sortTable(this)">Status</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-"""
-        
-        # Add stock impact table rows
-        for symbol in chart_data['all_symbols']:
-            if symbol in chart_data['stock_impacts']:
-                impact_data = chart_data['stock_impacts'][symbol]
-                individual_return = impact_data['individual_return']
-                impact = impact_data['impact']
-                is_dragger = impact_data['is_dragger']
-                
-                # Drawdown metrics
-                max_drawdown = impact_data.get('max_drawdown', 0)
-                current_drawdown = impact_data.get('current_drawdown', 0)
-                from_52w_high = impact_data.get('from_52w_high', 0)
-                from_52w_low = impact_data.get('from_52w_low', 0)
-                
-                row_class = 'dragger-row' if is_dragger else ''
-                status = '🚫 Dragger' if is_dragger else '✅ Helper'
-                impact_color = 'positive' if impact > 0 else 'negative'
-                individual_color = 'positive' if individual_return > 0 else 'negative'
-                
-                # Color coding for drawdown metrics
-                max_dd_color = 'negative' if max_drawdown < -10 else 'neutral'
-                current_dd_color = 'negative' if current_drawdown < -5 else 'neutral'
-                high_52w_color = 'negative' if from_52w_high < -20 else 'neutral'
-                low_52w_color = 'positive' if from_52w_low > 20 else 'neutral'
-                
-                html_content += f"""
-                        <tr class="{row_class}">
-                            <td><strong>{symbol}</strong></td>
-                            <td class="{individual_color}">{individual_return}%</td>
-                            <td class="{impact_color}">{"+" if impact > 0 else ""}{impact}%</td>
-                            <td class="{max_dd_color}">{max_drawdown}%</td>
-                            <td class="{current_dd_color}">{current_drawdown}%</td>
-                            <td class="{high_52w_color}">{from_52w_high}%</td>
-                            <td class="{low_52w_color}">{from_52w_low}%</td>
-                            <td>{status}</td>
-                        </tr>
-"""
-        
-        html_content += f"""
-                    </tbody>
-                </table>
-                </div>
-                <div class="methodology">
-                    <p><strong>📊 Column Explanations:</strong></p>
-                    <ul>
-                        <li><strong>Portfolio Impact:</strong> Positive values mean removing the stock improves portfolio performance (potential dragger)</li>
-                        <li><strong>Max Drawdown:</strong> Maximum percentage decline from peak during the period</li>
-                        <li><strong>Current Drawdown:</strong> Current percentage decline from the most recent peak</li>
-                        <li><strong>From 52W High:</strong> Percentage down from 52-week high (negative = below high)</li>
-                        <li><strong>From 52W Low:</strong> Percentage up from 52-week low (positive = above low)</li>
-                    </ul>
-                </div>
-            </div>
-
-    <script>
-        // Chart data
-        const chartData = {json.dumps(chart_data)};
-        let currentVisibleStocks = [...chartData.all_symbols];
-        
-        // Initialize chart
-        function initializeChart() {{
-            const traces = [];
-            
-            // Add main portfolio line
-            traces.push({{
-                x: chartData.portfolio_data.portfolio_dates,
-                y: chartData.portfolio_data.portfolio_returns,
-                mode: 'lines',
-                name: 'Portfolio Returns',
-                line: {{ color: '#1f77b4', width: 4 }},
-                hovertemplate: '<b>Portfolio Return</b><br>Date: %{{x}}<br>Return: %{{y:.2f}}%<extra></extra>',
-                legendgroup: 'portfolio'
-            }});
-            
-            // Add individual stock traces
-            Object.keys(chartData.individual_stocks).forEach(symbol => {{
-                const stockData = chartData.individual_stocks[symbol];
-                traces.push({{
-                    x: stockData.dates,
-                    y: stockData.returns,
-                    mode: 'lines',
-                    name: symbol,
-                    line: {{ color: stockData.color, width: 2, dash: 'dot' }},
-                    hovertemplate: `<b>${{symbol}}</b><br>Date: %{{x}}<br>Return: %{{y:.2f}}%<extra></extra>`,
-                    visible: true,
-                    legendgroup: symbol
-                }});
-            }});
-            
-            const layout = {{
-                title: {{text:'📈 Interactive Portfolio Returns - Click Legend to Remove/Add Stocks', font:{{color:'#c9d1d9'}}}},
-                xaxis: {{ title: 'Date', gridcolor:'#21262d', color:'#8b949e', showspikes: true, spikemode: 'across', spikesnap: 'cursor', spikethickness: 1, spikedash: 'dot', spikecolor: '#8b949e' }},
-                yaxis: {{ title: 'Cumulative Return (%)', gridcolor:'#21262d', color:'#8b949e', showspikes: true, spikemode: 'across', spikesnap: 'cursor', spikethickness: 1, spikedash: 'dot', spikecolor: '#8b949e' }},
-                hovermode: 'closest',
-                paper_bgcolor: '#161b22',
-                plot_bgcolor: '#0d1117',
-                font: {{color: '#c9d1d9'}},
-                height: 800,
-                width: 1400,
-                showlegend: true,
-                legend: {{
-                    orientation: 'v',
-                    yanchor: 'top',
-                    y: 1,
-                    xanchor: 'left',
-                    x: 1.02,
-                    bgcolor: 'rgba(22,27,34,0.9)',
-                    bordercolor: '#30363d',
-                    borderwidth: 1,
-                    font: {{size: 10, color:'#c9d1d9'}},
-                    itemsizing: 'constant',
-                    itemwidth: 30
-                }},
-                margin: {{
-                    l: 60,
-                    r: 200,  // More space for vertical legend
-                    t: 80,
-                    b: 80
-                }},
-                shapes: [{{
-                    type: 'line',
-                    x0: chartData.portfolio_data.portfolio_dates[0],
-                    x1: chartData.portfolio_data.portfolio_dates[chartData.portfolio_data.portfolio_dates.length - 1],
-                    y0: 0,
-                    y1: 0,
-                    line: {{ color: 'gray', width: 1, dash: 'dash' }}
-                }}]
-            }};
-            
-            Plotly.newPlot('portfolio-chart', traces, layout);
-            
-            // Add legend click handler for dynamic recalculation
-            document.getElementById('portfolio-chart').on('plotly_legendclick', function(data) {{
-                setTimeout(() => {{
-                    recalculatePortfolio();
-                }}, 100);
-                return true; // Allow normal legend behavior
-            }});
-        }}
-        
-        // Recalculate portfolio based on visible traces (optimized for large datasets)
-        function recalculatePortfolio() {{
-            const chart = document.getElementById('portfolio-chart');
-            const data = chart.data;
-            
-            // Get currently visible individual stocks
-            const visibleStocks = [];
-            data.forEach(trace => {{
-                if (trace.name !== 'Portfolio Returns' && 
-                    trace.visible !== false && 
-                    trace.visible !== 'legendonly') {{
-                    visibleStocks.push(trace.name);
-                }}
-            }});
-            
-            currentVisibleStocks = visibleStocks;
-            
-            // For large portfolios, show loading indicator
-            if (chartData.all_symbols.length > 100) {{
-                document.getElementById('current-return').textContent = 'Calculating...';
-            }}
-            
-            // Calculate new portfolio returns with visible stocks only
-            if (visibleStocks.length === 0) {{
-                // If no stocks visible, hide portfolio line
-                Plotly.restyle('portfolio-chart', {{ visible: 'legendonly' }}, [0]);
-                updateMetrics({{ 
-                    current_return: 0, 
-                    max_return: 0, 
-                    min_return: 0, 
-                    volatility: 0, 
-                    total_stocks: 0,
-                    portfolio_returns: [0]
-                }});
-                return;
-            }}
-            
-            // Use setTimeout for non-blocking calculation with large datasets
-            setTimeout(() => {{
-                calculatePortfolioMetrics(visibleStocks);
-            }}, 10);
-        }}
-        
-        // Separate function for portfolio metrics calculation
-        function calculatePortfolioMetrics(visibleStocks) {{
-            // Calculate equally weighted portfolio with visible stocks
-            const portfolioDates = [];
-            const portfolioReturns = [];
-            
-            // Get common dates (optimized for large datasets)
-            const allDates = new Set();
-            const stockDataCache = {{}};
-            
-            // Cache stock data for performance
-            visibleStocks.forEach(symbol => {{
-                if (chartData.individual_stocks[symbol]) {{
-                    stockDataCache[symbol] = chartData.individual_stocks[symbol];
-                    chartData.individual_stocks[symbol].dates.forEach(date => allDates.add(date));
-                }}
-            }});
-            
-            const sortedDates = Array.from(allDates).sort();
-            
-            // Calculate daily returns for visible stocks (batch processing)
-            const dailyReturns = {{}};
-            Object.keys(stockDataCache).forEach(symbol => {{
-                const stockData = stockDataCache[symbol];
-                const dates = stockData.dates;
-                const returns = stockData.returns;
-                
-                for (let i = 1; i < dates.length; i++) {{
-                    const date = dates[i];
-                    const prevReturn = returns[i-1];
-                    const currReturn = returns[i];
-                    const dailyReturn = currReturn - prevReturn;
-                    
-                    if (!dailyReturns[date]) dailyReturns[date] = [];
-                    dailyReturns[date].push(dailyReturn);
-                }}
-            }});
-            
-            // Calculate portfolio cumulative returns
-            let cumulativeReturn = 0;
-            sortedDates.forEach(date => {{
-                if (dailyReturns[date] && dailyReturns[date].length > 0) {{
-                    const avgDailyReturn = dailyReturns[date].reduce((a, b) => a + b, 0) / dailyReturns[date].length;
-                    cumulativeReturn += avgDailyReturn;
-                    portfolioDates.push(date);
-                    portfolioReturns.push(cumulativeReturn);
-                }}
-            }});
-            
-            // Update portfolio trace
-            if (portfolioDates.length > 0) {{
-                const newName = `Portfolio (${{visibleStocks.length}}/${{chartData.all_symbols.length}} stocks)`;
-                Plotly.restyle('portfolio-chart', {{
-                    x: [portfolioDates],
-                    y: [portfolioReturns],
-                    name: [newName],
-                    visible: [true]
-                }}, [0]);
-                
-                // Update metrics
-                const currentReturn = portfolioReturns[portfolioReturns.length - 1] || 0;
-                const maxReturn = Math.max(...portfolioReturns);
-                const minReturn = Math.min(...portfolioReturns);
-                const volatility = calculateVolatility(portfolioReturns);
-                
-                updateMetrics({{
-                    current_return: currentReturn.toFixed(2),
-                    max_return: maxReturn.toFixed(2),
-                    min_return: minReturn.toFixed(2),
-                    volatility: volatility.toFixed(2),
-                    total_stocks: visibleStocks.length,
-                    portfolio_returns: portfolioReturns
-                }});
-            }}
-        }}
-        
-        function calculateVolatility(returns) {{
-            if (returns.length < 2) return 0;
-            const dailyChanges = [];
-            for (let i = 1; i < returns.length; i++) {{
-                dailyChanges.push(returns[i] - returns[i-1]);
-            }}
-            const mean = dailyChanges.reduce((a, b) => a + b, 0) / dailyChanges.length;
-            const variance = dailyChanges.reduce((a, b) => a + Math.pow(b - mean, 2), 0) / dailyChanges.length;
-            return Math.sqrt(variance);
-        }}
-        
-        // Update performance metrics display
-        function updateMetrics(metrics) {{
-            document.getElementById('current-return').textContent = `${{metrics.current_return}}%`;
-            document.getElementById('current-return').className = 
-                'metric-value ' + (parseFloat(metrics.current_return) >= 0 ? 'positive' : 'negative');
-            
-            document.getElementById('max-return').textContent = `${{metrics.max_return}}%`;
-            document.getElementById('min-return').textContent = `${{metrics.min_return}}%`;
-            document.getElementById('volatility').textContent = `${{metrics.volatility}}%`;
-            document.getElementById('active-stocks').textContent = metrics.total_stocks;
-            
-            // Calculate and update drawdown metrics
-            const cumulativeReturns = metrics.portfolio_returns;
-            let maxDrawdown = 0;
-            let currentDrawdown = 0;
-            
-            if (cumulativeReturns && cumulativeReturns.length > 0) {{
-                let runningMax = cumulativeReturns[0];
-                
-                for (let i = 0; i < cumulativeReturns.length; i++) {{
-                    if (cumulativeReturns[i] > runningMax) {{
-                        runningMax = cumulativeReturns[i];
-                    }}
-                    
-                    const drawdown = cumulativeReturns[i] - runningMax;
-                    if (drawdown < maxDrawdown) {{
-                        maxDrawdown = drawdown;
-                    }}
-                }}
-                
-                // Current drawdown is from the latest running max
-                runningMax = Math.max(...cumulativeReturns);
-                currentDrawdown = cumulativeReturns[cumulativeReturns.length - 1] - runningMax;
-            }}
-            
-            document.getElementById('max-drawdown').textContent = `${{maxDrawdown.toFixed(2)}}%`;
-            document.getElementById('max-drawdown').className = 
-                'metric-value ' + (maxDrawdown >= 0 ? 'positive' : 'negative');
-                
-            document.getElementById('current-drawdown').textContent = `${{currentDrawdown.toFixed(2)}}%`;
-            document.getElementById('current-drawdown').className = 
-                'metric-value ' + (currentDrawdown >= 0 ? 'positive' : 'negative');
-        }}
-        
-        // Initialize the chart when page loads
-        document.addEventListener('DOMContentLoaded', initializeChart);
-    </script>
-
-    <div class="footer">
-        Portfolio Drag Analysis &bull; Generated by Portfolio Analysis System
-    </div>
+<h1>🎯 Portfolio Drag &amp; Risk Contribution</h1>
+<p class="subtitle">Backward drag (leave-one-out) and forward risk (MCTR) for current holdings — {html_escape(now)}</p>
+{body}
+<div class="footer">Portfolio Drag Analysis &bull; Generated by Portfolio Analysis System</div>
 </div>
 </body>
-</html>
-        """
-        
-        # Save report to file
-        # Ensure reports directory exists
-        os.makedirs('reports', exist_ok=True)
-        
-        # Generate filename with timestamp
-        date_str = datetime.now().strftime("%Y%m%d")
-        filename = f"reports/portfolio_drag_analysis_{date_str}.html"
-        
-        # Save HTML content to file
-        with open(filename, 'w', encoding='utf-8') as f:
-            f.write(html_content)
-        
+</html>"""
+        os.makedirs(output_dir, exist_ok=True)
+        filename = os.path.join(output_dir, f"portfolio_drag_analysis_{datetime.now().strftime('%Y%m%d')}.html")
+        with open(filename, 'w', encoding='utf-8') as fh:
+            fh.write(html)
         print(f"✅ Portfolio Drag Analysis Report saved: {filename}")
         return filename
 
-def generate_portfolio_drag_report(comprehensive_dataset: pd.DataFrame, historical_data: pd.DataFrame) -> str:
-    """Generate the portfolio drag analysis report"""
+
+def generate_portfolio_drag_report(comprehensive_dataset: pd.DataFrame, historical_data: pd.DataFrame,
+                                   benchmark_data=None) -> str:
+    """Generate the portfolio drag analysis report; returns the filename (or '' on error)."""
     try:
-        analyzer = PortfolioDragAnalyzer(comprehensive_dataset, historical_data)
-        return analyzer.generate_report()
+        return PortfolioDragAnalyzer(comprehensive_dataset, historical_data, benchmark_data).generate_report()
     except Exception as e:
-        return f"""
-        <html>
-        <head><title>Portfolio Drag Analysis - Error</title></head>
-        <body>
-            <h1>Portfolio Drag Analysis - Error</h1>
-            <p>Error generating portfolio drag analysis: {str(e)}</p>
-            <p>Details: {str(e)}</p>
-        </body>
-        </html>
-        """
+        print(f"⚠️  Portfolio drag analysis failed: {e}")
+        return ''
+
 
 if __name__ == "__main__":
     print("Portfolio Drag Analyzer module loaded successfully!")

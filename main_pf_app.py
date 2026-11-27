@@ -481,6 +481,20 @@ class PortfolioApp:
                     # Minervini stage classification (MUST run before scoring — scorer uses Stage/TT_Score)
                     minervini = MinerviniAnalyzer()
                     self.comprehensive_dataset = minervini.analyze_dataset(self.comprehensive_dataset)
+
+                    # Forward-looking metrics (weekly RRG, stage transitions, chandelier stop, pivots,
+                    # market-value weights, industry) — consumed by scorer/signals/alerts/action center
+                    try:
+                        from forward_metrics import enrich_dataset
+                        from data_fetcher import get_stock_data_smart
+                        bench_df = get_stock_data_smart(
+                            self.technical_analyzer.benchmark_config.rs_benchmark_index, force_update=False)
+                        self.comprehensive_dataset = enrich_dataset(
+                            self.comprehensive_dataset, self.historical_data, bench_df,
+                            getattr(self, 'portfolio_data', None))
+                        print("✅ Forward-looking metrics added (RRG, stage transitions, stops, pivots)")
+                    except Exception as fe:
+                        print(f"⚠️  Forward metrics skipped: {fe}")
                     
                     scorer = StockScorer()
                     self.comprehensive_dataset = scorer.score_dataset(self.comprehensive_dataset)
@@ -644,12 +658,15 @@ class PortfolioApp:
                     if rebal_path:
                         print(f"✅ Rebalance suggestions: {rebal_path}")
 
-                    # Momentum Rotation Map (RRG-style quadrants from RS / RS_Trend)
-                    from momentum_rotation import MomentumRotationAnalyzer
-                    rotation = MomentumRotationAnalyzer(self.comprehensive_dataset)
-                    rotation_path = rotation.generate_report()
-                    if rotation_path:
-                        print(f"✅ Momentum rotation: {rotation_path}")
+                    # Action Center (one prioritized row per holding across all perspectives)
+                    try:
+                        from action_center import ActionCenter
+                        ac_path = ActionCenter(self.comprehensive_dataset, self.historical_data,
+                                               benchmark_series).generate_report()
+                        if ac_path:
+                            print(f"✅ Action Center: {ac_path}")
+                    except Exception as ac_err:
+                        print(f"⚠️  Action Center skipped: {ac_err}")
 
                     # Relative Rotation Graph (weekly RS-Ratio / RS-Momentum vs benchmark)
                     try:
@@ -986,15 +1003,9 @@ class PortfolioApp:
         """Generate multiple filtered reports — parallel when configured"""
         if filter_names is None:
             essential_filters = [
-                "Stocks Below Weekly EMA 30",
-                "Stocks Above Weekly EMA 30", 
                 "Near 52-Week High (within 5%)",
-                "Oversold (RSI < 30)",
-                "Overbought (RSI > 70)",
                 "In Profit",
                 "In Loss",
-                "Stocks Below Weekly EMA 21",
-                "Stocks Above Weekly EMA 21",
                 "Stocks Below SMA 50",
                 "Stocks Above SMA 50"
             ]

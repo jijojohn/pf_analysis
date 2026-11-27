@@ -142,7 +142,8 @@ class StockScorer:
         return np.clip(score, 0, 20)
 
     def _momentum_score(self, row) -> float:
-        """Momentum Score (0-20). Uses Minervini stage + Trend Template scoring."""
+        """Momentum Score (0-20). Minervini stage + Trend Template (primary), weekly RRG
+        quadrant/heading vs NIFTY 500 and volatility contraction (forward-looking)."""
         stage = _safe(row, 'Stage', 1)
         tt_score = _safe(row, 'TT_Score', 0)
         score = 5.0  # conservative baseline
@@ -165,16 +166,26 @@ class StockScorer:
         elif stage == 4:
             score += 0  # Declining — no momentum credit
 
-        # Daily change contribution (kept — captures immediate momentum)
-        daily_chg = _safe(row, 'Daily_Change_%', 0)
-        if daily_chg > 2:
+        # Forward-looking relative momentum: weekly RRG vs benchmark (replaces noisy 1-day change).
+        quad = str(row.get('RRG_Quadrant', '') or '')
+        heading = _safe(row, 'RRG_Heading', -1)
+        if quad == 'Leading':
             score += 3
-        elif daily_chg > 0:
+        elif quad == 'Improving':
             score += 1.5
-        elif daily_chg < -2:
-            score -= 2
-        elif daily_chg < 0:
+        elif quad == 'Weakening':
             score -= 1
+        elif quad == 'Lagging':
+            score -= 2
+        if 0 <= heading <= 90:
+            score += 0.5    # rotating NE — relative strength accelerating
+        elif 180 <= heading <= 270:
+            score -= 0.5    # rotating SW — relative strength decaying
+
+        # Volatility contraction inside a base/uptrend (VCP-like setup) improves odds of a clean breakout.
+        vc = _safe(row, 'Vol_Contraction', 1.0)
+        if stage in (1, 2) and 0 < vc < 0.7:
+            score += 1
 
         return np.clip(score, 0, 20)
 

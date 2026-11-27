@@ -12,7 +12,12 @@ from plotly.subplots import make_subplots
 import plotly.io as pio
 from datetime import datetime, date
 from typing import Dict, List, Optional
-from report_style import get_base_css, get_sortable_table_js, get_nav_bar, get_how_it_works
+from report_style import (
+    get_base_css, get_sortable_table_js, get_nav_bar, get_how_it_works,
+    render_tabs, render_filter_bar, render_table, render_kpis, tag_pill, symbol_link, base_symbol,
+)
+
+PLOTLY_CDN = "https://cdn.plot.ly/plotly-3.1.0.min.js"
 
 # Set plotly template
 pio.templates.default = "plotly_dark"
@@ -54,388 +59,204 @@ class HTMLReportGenerator:
         
         return charts
     
-    def _create_allocation_chart(self, df: pd.DataFrame) -> go.Figure:
-        """Create portfolio allocation pie chart"""
+    # Shared Plotly dark-theme conventions (see copilot-instructions.md)
+    _SPIKES = dict(showspikes=True, spikemode='across', spikesnap='cursor',
+                   spikethickness=1, spikedash='dot', spikecolor='#8b949e', gridcolor='#21262d')
+
+    def _style(self, fig: go.Figure, title: str, height: int = 450, spikes: bool = True) -> go.Figure:
+        fig.update_layout(
+            title={'text': title, 'x': 0.5, 'xanchor': 'center', 'font': {'size': 16}},
+            template='plotly_dark', paper_bgcolor='#161b22', plot_bgcolor='#0d1117',
+            font=dict(color='#c9d1d9'), hovermode='closest', height=height,
+            legend=dict(bgcolor='rgba(22,27,34,0.9)', bordercolor='#30363d', borderwidth=1),
+            margin=dict(t=60, b=50, l=55, r=30),
+        )
+        if spikes:
+            fig.update_xaxes(**self._SPIKES)
+            fig.update_yaxes(**self._SPIKES)
+        return fig
+
+    @staticmethod
+    def _vol_pct(series: pd.Series) -> pd.Series:
+        """Annualised volatility in percent (dataset stores %, legacy callers pass fractions)."""
+        v = pd.to_numeric(series, errors='coerce')
+        return v * 100 if v.abs().median() < 3 else v
+
+    @staticmethod
+    def _labels(series) -> List[str]:
+        return [str(s).replace('.NS', '').replace('.BO', '') for s in series]
+
+    def _create_allocation_chart(self, df: pd.DataFrame, top_n: int = 15) -> go.Figure:
+        """Allocation donut: top N holdings + 'Others' (167 slices are unreadable)."""
         if 'Allocation_Pct' not in df.columns:
             return None
-        
+        alloc = df[['Symbol', 'Allocation_Pct']].dropna().sort_values('Allocation_Pct', ascending=False)
+        top = alloc.head(top_n)
+        labels = self._labels(top['Symbol'])
+        values = [round(float(v), 2) for v in top['Allocation_Pct']]
+        rest = float(alloc['Allocation_Pct'].iloc[top_n:].sum())
+        if rest > 0:
+            labels.append(f'Others ({len(alloc) - top_n})')
+            values.append(round(rest, 2))
         fig = go.Figure(data=[go.Pie(
-            labels=df['Symbol'],
-            values=df['Allocation_Pct'],
-            hole=0.4,
-            textinfo='label+percent',
-            textposition='outside',
-            marker=dict(
-                colors=px.colors.qualitative.Set3,
-                line=dict(color='#000000', width=2)
-            )
+            labels=labels, values=values, hole=0.45, sort=False,
+            textinfo='label+percent', textposition='inside',
+            marker=dict(colors=px.colors.qualitative.Set3, line=dict(color='#0d1117', width=1)),
+            hovertemplate='<b>%{label}</b><br>%{value:.2f}% of portfolio<extra></extra>',
         )])
-        
-        fig.update_layout(
-            title={
-                'text': 'Portfolio Allocation by Stock',
-                'x': 0.5,
-                'xanchor': 'center',
-                'font': {'size': 20}
-            },
-            template='plotly_dark',
-            showlegend=True,
-            height=500,
-            margin=dict(t=100, b=50, l=50, r=50)
-        )
-        
-        return fig
-    
+        return self._style(fig, f'Portfolio Allocation (Top {top_n} + Others)', 480, spikes=False)
+
     def _create_returns_chart(self, df: pd.DataFrame) -> go.Figure:
-        """Create returns distribution bar chart"""
+        """Holding return (vs buy price) per stock, sorted."""
         if 'Profit_Loss_Pct' not in df.columns:
             return None
-        
-        # Sort by returns for better visualization
-        df_sorted = df.sort_values('Profit_Loss_Pct', ascending=True)
-        
-        colors = ['#f44336' if x < 0 else '#4CAF50' for x in df_sorted['Profit_Loss_Pct']]
-        
+        d = df[['Symbol', 'Profit_Loss_Pct']].dropna().sort_values('Profit_Loss_Pct', ascending=False)
+        y = [round(float(v), 2) for v in d['Profit_Loss_Pct']]
         fig = go.Figure(data=[go.Bar(
-            x=df_sorted['Symbol'],
-            y=df_sorted['Profit_Loss_Pct'],
-            marker_color=colors,
-            text=[f"{x:.1f}%" for x in df_sorted['Profit_Loss_Pct']],
-            textposition='outside',
-            name='Returns'
+            x=self._labels(d['Symbol']), y=y,
+            marker_color=['#3fb950' if v >= 0 else '#f85149' for v in y],
+            hovertemplate='<b>%{x}</b><br>Return: %{y:+.2f}%<extra></extra>', name='Return',
         )])
-        
-        fig.update_layout(
-            title={
-                'text': 'Individual Stock Returns Distribution',
-                'x': 0.5,
-                'xanchor': 'center',
-                'font': {'size': 20}
-            },
-            xaxis_title='Stock Symbol',
-            yaxis_title='Return (%)',
-            template='plotly_dark',
-            height=500,
-            showlegend=False,
-            margin=dict(t=100, b=100, l=50, r=50)
-        )
-        
-        # Add zero line
-        fig.add_hline(y=0, line_dash="dash", line_color="white", opacity=0.7)
-        
-        # Rotate x-axis labels for better readability
-        fig.update_xaxes(tickangle=45)
-        
+        fig.add_hline(y=0, line_dash='dot', line_color='#8b949e')
+        fig = self._style(fig, 'Holding Returns vs Buy Price', 460)
+        fig.update_layout(showlegend=False, xaxis_title='', yaxis_title='Return (%)')
+        fig.update_xaxes(tickangle=-60, tickfont=dict(size=9))
         return fig
-    
+
     def _create_risk_return_chart(self, df: pd.DataFrame) -> go.Figure:
-        """Create risk vs return scatter plot"""
+        """Risk vs return scatter (bubble = allocation); labels on hover to avoid clutter."""
         if 'Profit_Loss_Pct' not in df.columns or 'volatility' not in df.columns:
             return None
-        
-        fig = go.Figure()
-        
-        # Calculate bubble sizes based on allocation
-        sizes = df.get('Allocation_Pct', pd.Series([10]*len(df))).fillna(10)
-        normalized_sizes = ((sizes - sizes.min()) / (sizes.max() - sizes.min()) * 30 + 10) if sizes.max() > sizes.min() else [20] * len(df)
-        # Ensure no NaN in sizes
-        if hasattr(normalized_sizes, 'fillna'):
-            normalized_sizes = normalized_sizes.fillna(15).tolist()
-        
-        fig.add_trace(go.Scatter(
-            x=df['volatility'],
-            y=df['Profit_Loss_Pct'],
-            mode='markers+text',
-            text=df['Symbol'],
-            textposition='top center',
-            marker=dict(
-                size=normalized_sizes,
-                color=df['Profit_Loss_Pct'],
-                colorscale='RdYlGn',
-                showscale=True,
-                colorbar=dict(title="Return %"),
-                line=dict(width=2, color='white')
-            ),
+        d = df.dropna(subset=['Profit_Loss_Pct', 'volatility'])
+        if d.empty:
+            return None
+        sizes = d['Allocation_Pct'].fillna(0) if 'Allocation_Pct' in d.columns else pd.Series(1.0, index=d.index)
+        span = sizes.max() - sizes.min()
+        bubble = ((sizes - sizes.min()) / span * 28 + 8) if span > 0 else pd.Series(14.0, index=d.index)
+        fig = go.Figure(go.Scatter(
+            x=[round(float(v), 2) for v in self._vol_pct(d['volatility'])],
+            y=[round(float(v), 2) for v in d['Profit_Loss_Pct']],
+            mode='markers', text=self._labels(d['Symbol']),
+            marker=dict(size=[round(float(v), 1) for v in bubble],
+                        color=[round(float(v), 2) for v in d['Profit_Loss_Pct']], colorscale='RdYlGn',
+                        cmid=0, showscale=True, colorbar=dict(title='Return %'),
+                        line=dict(width=1, color='#30363d')),
+            hovertemplate='<b>%{text}</b><br>Volatility: %{x:.1f}%<br>Return: %{y:+.2f}%<extra></extra>',
             name='Stocks',
-            hovertemplate='<b>%{text}</b><br>' +
-                         'Volatility: %{x:.2%}<br>' +
-                         'Return: %{y:.2f}%<br>' +
-                         '<extra></extra>'
         ))
-        
-        fig.update_layout(
-            title={
-                'text': 'Risk vs Return Analysis',
-                'x': 0.5,
-                'xanchor': 'center',
-                'font': {'size': 20}
-            },
-            xaxis_title='Volatility (Risk)',
-            yaxis_title='Return (%)',
-            template='plotly_dark',
-            height=600,
-            margin=dict(t=100, b=50, l=50, r=50)
-        )
-        
-        # Add quadrant lines if we have data
-        if len(df) > 1:
-            mean_vol = df['volatility'].mean()
-            mean_ret = df['Profit_Loss_Pct'].mean()
-            
-            fig.add_vline(x=mean_vol, line_dash="dash", line_color="white", opacity=0.5)
-            fig.add_hline(y=mean_ret, line_dash="dash", line_color="white", opacity=0.5)
-        
+        if len(d) > 1:
+            fig.add_vline(x=float(self._vol_pct(d['volatility']).mean()), line_dash='dot', line_color='#8b949e')
+            fig.add_hline(y=float(d['Profit_Loss_Pct'].mean()), line_dash='dot', line_color='#8b949e')
+        fig = self._style(fig, 'Risk vs Return (bubble = allocation)', 520)
+        fig.update_layout(xaxis_title='Volatility (annualised, %)', yaxis_title='Return (%)')
         return fig
-    
-    def _create_cumulative_returns_chart(self, df: pd.DataFrame, portfolio_manager) -> go.Figure:
-        """Create cumulative returns chart"""
+
+    def _create_cumulative_returns_chart(self, df: pd.DataFrame, portfolio_manager,
+                                         top_n: int = 5, lookback_bars: int = 504) -> go.Figure:
+        """Cumulative return of the top-N holdings by allocation over the last ~2 years."""
         fig = go.Figure()
-        
         try:
-            symbols = df['Symbol'].tolist()[:5]  # Limit to top 5 for readability
-            
-            for symbol in symbols:
+            order = df.sort_values('Allocation_Pct', ascending=False) if 'Allocation_Pct' in df.columns else df
+            for symbol in order['Symbol'].tolist()[:top_n]:
                 stock_data = portfolio_manager.get_stock_data(symbol)
-                
-                if not stock_data.empty and 'close' in stock_data.columns:
-                    # Calculate daily returns and cumulative returns
-                    daily_returns = stock_data['close'].pct_change(fill_method=None)
-                    daily_returns = daily_returns.fillna(0.0)
-                    cumulative_returns = (1 + daily_returns).cumprod() - 1
-                    
-                    fig.add_trace(go.Scatter(
-                        x=stock_data.index,
-                        y=cumulative_returns * 100,
-                        mode='lines',
-                        name=symbol.replace('.NS', '').replace('.BO', ''),
-                        line=dict(width=2),
-                        hovertemplate='<b>%{fullData.name}</b><br>' +
-                                     'Date: %{x}<br>' +
-                                     'Cumulative Return: %{y:.2f}%<br>' +
-                                     '<extra></extra>'
-                    ))
-            
-            fig.update_layout(
-                title={
-                    'text': 'Cumulative Returns Over Time (Top 5 Holdings)',
-                    'x': 0.5,
-                    'xanchor': 'center',
-                    'font': {'size': 20}
-                },
-                xaxis_title='Date',
-                yaxis_title='Cumulative Return (%)',
-                template='plotly_dark',
-                height=800,
-                width=1400,
-                hovermode='closest',
-                margin=dict(
-                    l=60,
-                    r=200,
-                    t=80,
-                    b=80
-                ),
-                showlegend=True,
-                legend=dict(
-                    orientation="v",
-                    yanchor="top",
-                    y=1,
-                    xanchor="left",
-                    x=1.02,
-                    bgcolor="rgba(22,27,34,0.9)",
-                    bordercolor="#30363d",
-                    borderwidth=1,
-                    font=dict(size=10, color='#c9d1d9'),
-                    itemsizing="constant",
-                    itemwidth=30
-                )
-            )
-            
-            # Add range selector and crosshair spikes
-            fig.update_layout(
-                xaxis=dict(
-                    showspikes=True,
-                    spikemode='across',
-                    spikesnap='cursor',
-                    spikethickness=1,
-                    spikedash='dot',
-                    spikecolor='#8b949e',
-                    rangeselector=dict(
-                        buttons=list([
-                            dict(count=1, label="1M", step="month", stepmode="backward"),
-                            dict(count=3, label="3M", step="month", stepmode="backward"),
-                            dict(count=6, label="6M", step="month", stepmode="backward"),
-                            dict(count=1, label="1Y", step="year", stepmode="backward"),
-                            dict(step="all")
-                        ])
-                    ),
-                    rangeslider=dict(visible=True),
-                    type="date"
-                ),
-                yaxis=dict(
-                    showspikes=True,
-                    spikemode='across',
-                    spikesnap='cursor',
-                    spikethickness=1,
-                    spikedash='dot',
-                    spikecolor='#8b949e'
-                )
-            )
-            
+                if stock_data is None or stock_data.empty or 'close' not in stock_data.columns:
+                    continue
+                close = pd.to_numeric(stock_data['close'], errors='coerce').dropna().tail(lookback_bars)
+                if close.empty or close.iloc[0] <= 0:
+                    continue
+                cum = (close / close.iloc[0] - 1) * 100
+                fig.add_trace(go.Scatter(
+                    x=[str(i)[:10] for i in close.index], y=[round(float(v), 2) for v in cum],
+                    mode='lines', name=self._labels([symbol])[0], line=dict(width=2),
+                    hovertemplate='<b>%{fullData.name}</b><br>%{x}<br>Cumulative: %{y:+.2f}%<extra></extra>',
+                ))
+            fig = self._style(fig, f'Cumulative Returns — Top {top_n} Holdings by Allocation (≈2y)', 520)
+            fig.update_layout(yaxis_title='Cumulative Return (%)',
+                              legend=dict(orientation='h', y=-0.12, bgcolor='rgba(22,27,34,0.9)'))
+            fig.update_xaxes(type='date', rangeselector=dict(
+                bgcolor='#21262d', activecolor='#30363d',
+                buttons=[dict(count=1, label='1M', step='month', stepmode='backward'),
+                         dict(count=3, label='3M', step='month', stepmode='backward'),
+                         dict(count=6, label='6M', step='month', stepmode='backward'),
+                         dict(count=1, label='1Y', step='year', stepmode='backward'),
+                         dict(step='all')]))
         except Exception as e:
             print(f"⚠️  Error creating cumulative returns chart: {e}")
-        
         return fig
-    
+
     def _create_technical_summary_chart(self, df: pd.DataFrame) -> go.Figure:
-        """Create technical indicators summary chart"""
+        """Stage & signal distribution (falls back to an RSI histogram)."""
+        if 'Stage' in df.columns and 'Signal' in df.columns:
+            stages = pd.to_numeric(df['Stage'], errors='coerce').value_counts()
+            sig_order = ['Strong Buy', 'Buy', 'Hold', 'Sell', 'Strong Sell']
+            sigs = df['Signal'].value_counts()
+            fig = make_subplots(rows=1, cols=2, subplot_titles=('Minervini Stage', 'Signal'))
+            fig.add_trace(go.Bar(x=[f'Stage {s}' for s in (1, 2, 3, 4)],
+                                 y=[int(stages.get(s, 0)) for s in (1, 2, 3, 4)],
+                                 marker_color=[STAGE_COLORS[s] for s in (1, 2, 3, 4)], showlegend=False,
+                                 hovertemplate='%{x}: %{y}<extra></extra>'), row=1, col=1)
+            fig.add_trace(go.Bar(x=sig_order, y=[int(sigs.get(s, 0)) for s in sig_order],
+                                 marker_color=[SIGNAL_COLORS[s] for s in sig_order], showlegend=False,
+                                 hovertemplate='%{x}: %{y}<extra></extra>'), row=1, col=2)
+            return self._style(fig, 'Stage & Signal Distribution', 400)
         if 'rsi' not in df.columns:
             return None
-        
-        # Create subplots for different technical indicators
-        fig = make_subplots(
-            rows=2, cols=2,
-            subplot_titles=('RSI Distribution', 'MACD Signals', 'Bollinger Band Positions', 'Volume Ratios'),
-            specs=[[{"type": "bar"}, {"type": "bar"}],
-                   [{"type": "bar"}, {"type": "bar"}]]
-        )
-        
-        try:
-            # RSI Distribution
-            rsi_data = df['rsi'].dropna()
-            if not rsi_data.empty:
-                rsi_colors = ['red' if x > 70 else 'orange' if x < 30 else 'green' for x in rsi_data]
-                fig.add_trace(go.Bar(
-                    x=df['Symbol'],
-                    y=rsi_data,
-                    marker_color=rsi_colors,
-                    name='RSI',
-                    showlegend=False
-                ), row=1, col=1)
-                
-                fig.add_hline(y=70, line_dash="dash", line_color="red", row=1, col=1)
-                fig.add_hline(y=30, line_dash="dash", line_color="green", row=1, col=1)
-            
-            # MACD Signals
-            if 'macd' in df.columns:
-                macd_data = df['macd'].dropna()
-                if not macd_data.empty:
-                    macd_colors = ['green' if x > 0 else 'red' for x in macd_data]
-                    fig.add_trace(go.Bar(
-                        x=df['Symbol'],
-                        y=macd_data,
-                        marker_color=macd_colors,
-                        name='MACD',
-                        showlegend=False
-                    ), row=1, col=2)
-                    
-                    fig.add_hline(y=0, line_dash="dash", line_color="white", row=1, col=2)
-            
-            # Bollinger Band Positions
-            if 'bb_position' in df.columns:
-                bb_data = df['bb_position'].dropna()
-                if not bb_data.empty:
-                    bb_colors = ['red' if x > 0.8 else 'orange' if x < 0.2 else 'green' for x in bb_data]
-                    fig.add_trace(go.Bar(
-                        x=df['Symbol'],
-                        y=bb_data,
-                        marker_color=bb_colors,
-                        name='BB Position',
-                        showlegend=False
-                    ), row=2, col=1)
-                    
-                    fig.add_hline(y=0.8, line_dash="dash", line_color="red", row=2, col=1)
-                    fig.add_hline(y=0.2, line_dash="dash", line_color="green", row=2, col=1)
-            
-            # Volume Ratios
-            if 'volume_ratio' in df.columns:
-                vol_data = df['volume_ratio'].dropna()
-                if not vol_data.empty:
-                    vol_colors = ['green' if x > 1.5 else 'orange' if x > 1 else 'gray' for x in vol_data]
-                    fig.add_trace(go.Bar(
-                        x=df['Symbol'],
-                        y=vol_data,
-                        marker_color=vol_colors,
-                        name='Volume Ratio',
-                        showlegend=False
-                    ), row=2, col=2)
-                    
-                    fig.add_hline(y=1, line_dash="dash", line_color="white", row=2, col=2)
-            
-            fig.update_layout(
-                title={
-                    'text': 'Technical Indicators Summary',
-                    'x': 0.5,
-                    'xanchor': 'center',
-                    'font': {'size': 20}
-                },
-                template='plotly_dark',
-                height=600,
-                margin=dict(t=100, b=50, l=50, r=50)
-            )
-            
-            # Update all x-axes to rotate labels
-            fig.update_xaxes(tickangle=45)
-            
-        except Exception as e:
-            print(f"⚠️  Error creating technical summary chart: {e}")
-        
-        return fig
-    
+        fig = go.Figure(go.Histogram(x=[round(float(v), 1) for v in df['rsi'].dropna()], nbinsx=20,
+                                     marker_color='#58a6ff'))
+        fig.add_vline(x=70, line_dash='dot', line_color='#f85149')
+        fig.add_vline(x=30, line_dash='dot', line_color='#3fb950')
+        return self._style(fig, 'RSI Distribution', 400)
+
     def generate_html_report(self, portfolio_data, insights, charts, output_filename=None):
-        """Generate comprehensive HTML report with interactive charts"""
+        """Generate the main portfolio HTML report (KPIs + tabs). Returns the filename."""
         if output_filename is None:
             timestamp = datetime.now().strftime("%Y%m%d")
             output_filename = f"reports/portfolio_report_{timestamp}.html"
         elif not output_filename.startswith('reports/'):
             output_filename = f"reports/{output_filename}"
-        
-        # Ensure reports directory exists
+
         import os
-        os.makedirs('reports', exist_ok=True)
-        
-        # Build complete HTML
-        html_parts = []
-        html_parts.append(self._get_html_header())
-        
-        # How This Report Works
-        html_parts.append(get_how_it_works('How This Report Works', [
-            ('Summary Cards', 'Show portfolio totals — investment, current value, P&L, return %, and stock count at a glance'),
-            ('Performance Highlights', 'Identify best and worst performing stocks in your portfolio'),
-            ('Portfolio Verdict', 'Composite Score (0-100) across Relative Strength, Trend, Momentum, Risk & Volume — drives Buy/Hold/Sell signals'),
-            ('Interactive Charts', 'Allocation pie, returns bar, risk-return scatter, cumulative line & technical heatmap — click legends to toggle'),
-            ('Analysis Table', 'Sortable table with price, return, RSI, volatility and allocation — click any header to sort'),
-        ]))
-        
-        # Summary cards
-        html_parts.append(self._generate_summary_cards(insights))
-        
-        # Performance highlights
-        html_parts.append(self._generate_performance_highlights(insights))
-        
-        # Portfolio Verdict & Top Actions (new)
-        html_parts.append(self._generate_portfolio_verdict(portfolio_data, insights))
-        
-        # Charts section
-        html_parts.append(self._generate_charts_section(charts))
-        
-        # Analysis table
-        html_parts.append(self._generate_analysis_table(portfolio_data))
-        
-        # Footer
-        html_parts.append(self._get_html_footer())
-        
-        # Combine all parts
-        html_content = ''.join(html_parts)
-        
-        # Write to file
+        os.makedirs(os.path.dirname(output_filename) or 'reports', exist_ok=True)
+
+        df = portfolio_data if isinstance(portfolio_data, pd.DataFrame) else pd.DataFrame(portfolio_data)
+        insights = insights or {}
+        charts = charts or {}
+
+        overview = (self._generate_portfolio_verdict(df, insights)
+                    + self._generate_performance_highlights(insights)
+                    + self._generate_top_actions(df))
+        holdings = self._generate_analysis_table(df)
+        charts_html = self._generate_charts_section(charts)
+        guide = get_how_it_works('How This Report Works', [
+            ('KPIs', 'Portfolio totals — investment, value, P&L, return, average composite score and Minervini stage mix'),
+            ('Overview', 'Portfolio verdict, best/worst performers and the top add / review candidates by composite score'),
+            ('Holdings', 'Sortable, filterable table — chip filters by Signal and Stage (OR within a group, AND across groups); search by symbol'),
+            ('Charts', 'Allocation, returns, risk-return, cumulative returns and stage/signal mix — one chart per sub-tab'),
+            ('Composite Score', '0-100 across Relative Strength (vs NIFTY 500), Trend, Momentum (Minervini stage), Risk and Value/Volume — drives Buy/Hold/Sell'),
+            ('Drill-down', 'Click any symbol to open it in the Action Center'),
+        ])
+
+        tabs = [('🎯 Overview', overview or "<p style='color:#8b949e'>No insights available.</p>", None)]
+        if holdings:
+            tabs.append(('📋 Holdings', holdings, len(df)))
+        if charts_html:
+            tabs.append(('📊 Charts', charts_html, None))
+        tabs.append(('📖 Guide', guide, None))
+
+        html_content = ''.join([
+            self._get_html_header(),
+            self._generate_summary_cards(insights, df),
+            render_tabs('pr', tabs),
+            self._get_html_footer(),
+        ])
         with open(output_filename, 'w', encoding='utf-8') as f:
             f.write(html_content)
-        
+
         print(f"✅ HTML report saved: {output_filename}")
         return output_filename
-    
+
     def _get_html_header(self) -> str:
-        """Get HTML header with shared dark-theme CSS"""
+        """Get HTML header with shared dark-theme CSS (Plotly loaded once via CDN)."""
         nav = get_nav_bar('Portfolio Report')
         return f"""<!DOCTYPE html>
 <html lang="en">
@@ -444,11 +265,12 @@ class HTMLReportGenerator:
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Portfolio Analysis Report</title>
 <style>{get_base_css()}
-    .chart-container {{ background:#161b22; border:1px solid #30363d; border-radius:10px; padding:20px; margin:20px 0; }}
-    .chart-title {{ font-size:1.3em; color:#58a6ff; margin-bottom:15px; padding-bottom:8px; border-bottom:1px solid #30363d; font-weight:600; }}
+    .chart-container {{ background:#161b22; border:1px solid #30363d; border-radius:10px; padding:16px; margin:12px 0; }}
+    .chart-title {{ font-size:1.2em; color:#58a6ff; margin-bottom:10px; padding-bottom:6px; border-bottom:1px solid #30363d; font-weight:600; }}
+    .st1 {{ color:{STAGE_COLORS[1]}; }} .st2 {{ color:{STAGE_COLORS[2]}; }} .st3 {{ color:{STAGE_COLORS[3]}; }} .st4 {{ color:{STAGE_COLORS[4]}; }}
 </style>
 <script>{get_sortable_table_js()}</script>
-<script src="https://cdn.plot.ly/plotly-latest.min.js"></script>
+<script src="{PLOTLY_CDN}"></script>
 </head>
 <body>
 {nav}
@@ -456,202 +278,199 @@ class HTMLReportGenerator:
     <h1>Portfolio Analysis Report</h1>
     <p class="subtitle">Generated on {datetime.now().strftime('%B %d, %Y at %I:%M %p')}</p>
 """
-    
-    def _generate_summary_cards(self, insights: Dict) -> str:
-        """Generate summary cards HTML"""
-        if 'portfolio_summary' not in insights:
-            return ""
-        
-        ps = insights['portfolio_summary']
-        total_return_color = 'positive' if ps.get('portfolio_return_pct', 0) >= 0 else 'negative'
-        
-        return f"""
-    <div class="cards">
-        <div class="card">
-            <div class="label">💰 Total Investment</div>
-            <div class="value">₹{ps.get('total_investment', 0):,.0f}</div>
-        </div>
-        <div class="card">
-            <div class="label">📈 Current Value</div>
-            <div class="value">₹{ps.get('current_value', 0):,.0f}</div>
-        </div>
-        <div class="card">
-            <div class="label">📊 Total P&L</div>
-            <div class="value {total_return_color}">₹{ps.get('total_pnl', 0):,.0f}</div>
-        </div>
-        <div class="card">
-            <div class="label">📈 Portfolio Return</div>
-            <div class="value {total_return_color}">{ps.get('portfolio_return_pct', 0):.2f}%</div>
-        </div>
-        <div class="card">
-            <div class="label">🏢 Total Stocks</div>
-            <div class="value">{ps.get('total_stocks', 0)}</div>
-        </div>
-    </div>
-"""
-    
+
+    def _generate_summary_cards(self, insights: Dict, df: Optional[pd.DataFrame] = None) -> str:
+        """Top KPI row: portfolio totals + score / stage / signal mix."""
+        items = []
+        ps = insights.get('portfolio_summary') if insights else None
+        if ps:
+            ret = ps.get('portfolio_return_pct', 0)
+            pnl_col = '#3fb950' if ret >= 0 else '#f85149'
+            items += [
+                ('Total Investment', f"₹{ps.get('total_investment', 0):,.0f}", 'cost basis', '#58a6ff'),
+                ('Current Value', f"₹{ps.get('current_value', 0):,.0f}", f"{ps.get('total_stocks', 0)} stocks", '#58a6ff'),
+                ('Total P&L', f"₹{ps.get('total_pnl', 0):,.0f}", 'unrealised', pnl_col),
+                ('Portfolio Return', f"{ret:+.2f}%", 'vs buy price', pnl_col),
+            ]
+        if df is not None and not df.empty:
+            if 'Composite_Score' in df.columns:
+                avg = float(pd.to_numeric(df['Composite_Score'], errors='coerce').mean())
+                items.append(('Avg Composite Score', f'{avg:.0f}', '0-100',
+                              '#3fb950' if avg >= 65 else '#d29922' if avg >= 40 else '#f85149'))
+            if 'Stage' in df.columns:
+                st = pd.to_numeric(df['Stage'], errors='coerce')
+                alloc = (pd.to_numeric(df['Allocation_Pct'], errors='coerce').fillna(0)
+                         if 'Allocation_Pct' in df.columns else pd.Series(0.0, index=df.index))
+                tot = float(alloc.sum()) or 1.0
+                items.append(('Stage 2 · Advancing', int((st == 2).sum()),
+                              f'{alloc[st == 2].sum() / tot * 100:.0f}% of capital', STAGE_COLORS[2]))
+                items.append(('Stage 4 · Declining', int((st == 4).sum()),
+                              f'{alloc[st == 4].sum() / tot * 100:.0f}% of capital', STAGE_COLORS[4]))
+            if 'Signal' in df.columns:
+                sig = df['Signal'].astype(str)
+                b = int(sig.isin(['Strong Buy', 'Buy']).sum())
+                sl = int(sig.isin(['Strong Sell', 'Sell']).sum())
+                items.append(('Signals', f'{b} / {sl}', f'Buy / Sell · {int((sig == "Hold").sum())} Hold', '#a371f7'))
+        return render_kpis(items) if items else ''
+
     def _generate_performance_highlights(self, insights: Dict) -> str:
-        """Generate performance highlights HTML"""
-        if 'performance' not in insights:
+        """Best / worst performer cards."""
+        if not insights or 'performance' not in insights:
             return ""
-        
         perf = insights['performance']
-        best_color = 'positive' if perf['best_performer']['return_pct'] >= 0 else 'negative'
-        worst_color = 'positive' if perf['worst_performer']['return_pct'] >= 0 else 'negative'
-        
-        return f"""
-    <div class="cards">
-        <div class="card">
-            <div class="label">🏆 Best Performer</div>
-            <div class="value {best_color}">{perf['best_performer']['symbol']}</div>
-            <div class="sub {best_color}">{perf['best_performer']['return_pct']:.2f}% return</div>
-        </div>
-        <div class="card">
-            <div class="label">📉 Worst Performer</div>
-            <div class="value {worst_color}">{perf['worst_performer']['symbol']}</div>
-            <div class="sub {worst_color}">{perf['worst_performer']['return_pct']:.2f}% return</div>
-        </div>
-    </div>
-"""
-    
+        best, worst = perf['best_performer'], perf['worst_performer']
+        return render_kpis([
+            ('🏆 Best Performer', symbol_link(best['symbol']), f"{best['return_pct']:+.2f}% return",
+             '#3fb950' if best['return_pct'] >= 0 else '#f85149'),
+            ('📉 Worst Performer', symbol_link(worst['symbol']), f"{worst['return_pct']:+.2f}% return",
+             '#3fb950' if worst['return_pct'] >= 0 else '#f85149'),
+        ])
+
     def _generate_portfolio_verdict(self, analysis_df: pd.DataFrame, insights: Dict) -> str:
-        """Generate Portfolio Verdict card with top-actions and scoring summary."""
-        if analysis_df.empty:
+        """Portfolio Verdict card: average composite score + signal mix."""
+        if analysis_df.empty or 'Composite_Score' not in analysis_df.columns:
             return ""
-
-        parts = []
-
-        # --- Scoring summary if Composite_Score present ---
-        if 'Composite_Score' in analysis_df.columns:
-            avg_score = analysis_df['Composite_Score'].mean()
-            buy_count = len(analysis_df[analysis_df.get('Signal', pd.Series()).isin(['Strong Buy', 'Buy'])]) if 'Signal' in analysis_df.columns else 0
-            sell_count = len(analysis_df[analysis_df.get('Signal', pd.Series()).isin(['Strong Sell', 'Sell'])]) if 'Signal' in analysis_df.columns else 0
-            hold_count = len(analysis_df[analysis_df.get('Signal', pd.Series()) == 'Hold']) if 'Signal' in analysis_df.columns else 0
-
-            # Top recommendations
-            top_buys = analysis_df.nlargest(3, 'Composite_Score')[['Symbol', 'Composite_Score']].values.tolist() if len(analysis_df) > 0 else []
-            top_sells = analysis_df.nsmallest(3, 'Composite_Score')[['Symbol', 'Composite_Score']].values.tolist() if len(analysis_df) > 0 else []
-
-            buy_chips = ' '.join(f'<span style="background:#4CAF50;color:#fff;padding:3px 10px;border-radius:12px;font-size:0.85em">{s} ({sc:.0f})</span>' for s, sc in top_buys)
-            sell_chips = ' '.join(f'<span style="background:#f44336;color:#fff;padding:3px 10px;border-radius:12px;font-size:0.85em">{s} ({sc:.0f})</span>' for s, sc in top_sells)
-
-            score_color = '#4CAF50' if avg_score >= 65 else '#FF9800' if avg_score >= 40 else '#f44336'
-            verdict_text = 'Portfolio is in strong shape — keep riding winners' if avg_score >= 65 else \
-                           'Portfolio is mixed — prune weak positions and monitor closely' if avg_score >= 40 else \
-                           'Portfolio needs urgent attention — several positions are deteriorating'
-
-            parts.append(f"""
+        avg_score = float(pd.to_numeric(analysis_df['Composite_Score'], errors='coerce').mean())
+        sig = analysis_df['Signal'].astype(str) if 'Signal' in analysis_df.columns else pd.Series(dtype=str)
+        buy_count = int(sig.isin(['Strong Buy', 'Buy']).sum())
+        sell_count = int(sig.isin(['Strong Sell', 'Sell']).sum())
+        hold_count = int((sig == 'Hold').sum())
+        score_color = '#3fb950' if avg_score >= 65 else '#d29922' if avg_score >= 40 else '#f85149'
+        verdict_text = ('Portfolio is in strong shape — keep riding winners' if avg_score >= 65 else
+                        'Portfolio is mixed — prune weak positions and monitor closely' if avg_score >= 40 else
+                        'Portfolio needs urgent attention — several positions are deteriorating')
+        return f"""
     <div class="chart-container" style="border-left:5px solid {score_color}">
-        <div class="chart-title">🎯 Portfolio Verdict</div>
-        <div style="display:flex;gap:30px;align-items:center;flex-wrap:wrap">
-            <div style="text-align:center;min-width:120px">
-                <div style="font-size:3em;font-weight:bold;color:{score_color}">{avg_score:.0f}</div>
-                <div style="opacity:0.7;font-size:0.9em">Avg Composite Score</div>
+        <div style="display:flex;gap:24px;align-items:center;flex-wrap:wrap">
+            <div style="text-align:center;min-width:110px">
+                <div style="font-size:2.6em;font-weight:bold;color:{score_color}">{avg_score:.0f}</div>
+                <div style="color:#8b949e;font-size:0.85em">Avg Composite Score</div>
             </div>
             <div style="flex:1;min-width:250px">
-                <p style="font-size:1.1em;margin:0 0 8px 0"><strong>{verdict_text}</strong></p>
-                <p style="margin:0;opacity:0.8">
-                    Signals: <span class="positive">{buy_count} Buy</span> |
-                    <span style="color:#FF9800">{hold_count} Hold</span> |
-                    <span class="negative">{sell_count} Sell</span>
-                </p>
+                <p style="font-size:1.1em;margin:0 0 6px 0"><strong>🎯 {verdict_text}</strong></p>
+                <p style="margin:0;color:#8b949e">Signals: <span class="positive">{buy_count} Buy</span> |
+                    <span class="neutral">{hold_count} Hold</span> | <span class="negative">{sell_count} Sell</span></p>
+                <p style="margin:6px 0 0;color:#8b949e;font-size:0.85em">Score = Relative Strength vs NIFTY 500, Trend,
+                    Momentum (Minervini stage), Risk (Sharpe/Sortino) and Value/Volume. Signals combine the score with
+                    trend/stage confirmations (Buy requires Stage 1/2).</p>
             </div>
         </div>
-        <div style="margin-top:18px">
-            <div style="margin-bottom:8px"><strong>Top Scoring (consider adding):</strong> {buy_chips}</div>
-            <div><strong>Bottom Scoring (review/exit):</strong> {sell_chips}</div>
-        </div>
-        <div style="margin-top:12px;padding:10px;background:rgba(255,255,255,0.05);border-radius:8px;font-size:0.85em;opacity:0.8">
-            <strong>How we arrived here:</strong> Each stock is scored 0-100 across five categories —
-            Relative Strength (benchmark comparison), Trend (moving average position), Momentum (RSI &amp; daily change),
-            Risk (Sharpe &amp; Sortino ratios), and Value/Volume (52-week position &amp; relative volume).
-            The signal (Buy/Hold/Sell) is derived from the composite score combined with trend and risk confirmations.
-        </div>
     </div>
-""")
-        return ''.join(parts)
+"""
+
+    def _generate_top_actions(self, df: pd.DataFrame, n: int = 5) -> str:
+        """Top-N add candidates and bottom-N review candidates by composite score."""
+        if df.empty or 'Composite_Score' not in df.columns:
+            return ""
+        d = df.assign(_score=pd.to_numeric(df['Composite_Score'], errors='coerce')).dropna(subset=['_score'])
+
+        def chips(sub, color):
+            out = []
+            for _, r in sub.iterrows():
+                stage = f" · S{int(r['Stage'])}" if 'Stage' in r and pd.notna(r.get('Stage')) else ''
+                label = f"{r['_score']:.0f}{stage}"
+                out.append(f"{symbol_link(r['Symbol'])} {tag_pill(label, color)}")
+            return ' &nbsp; '.join(out)
+
+        top = d.nlargest(n, '_score')
+        bottom = d.nsmallest(n, '_score')
+        return f"""
+    <div class="section">
+        <h3>⚡ Top Actions</h3>
+        <p style="margin:6px 0"><strong class="positive">Highest scores (consider adding):</strong> {chips(top, '#3fb950')}</p>
+        <p style="margin:6px 0"><strong class="negative">Lowest scores (review / exit):</strong> {chips(bottom, '#f85149')}</p>
+    </div>
+"""
 
     def _generate_charts_section(self, charts: Dict) -> str:
-        """Generate charts section HTML"""
-        html_parts = []
-        
+        """One sub-tab per chart (avoids a long vertical stack of charts)."""
         chart_titles = {
-            'allocation': 'Portfolio Allocation',
-            'returns': 'Returns Distribution',
-            'risk_return': 'Risk vs Return Analysis',
-            'cumulative': 'Cumulative Returns Over Time',
-            'technical_summary': 'Technical Indicators Summary'
+            'allocation': '🥧 Allocation',
+            'returns': '📊 Returns',
+            'risk_return': '🎯 Risk vs Return',
+            'cumulative': '📈 Cumulative',
+            'technical_summary': '🧭 Stage & Signal',
         }
-        
-        for chart_key, chart_title in chart_titles.items():
-            if chart_key in charts and charts[chart_key] is not None:
-                html_parts.append('<div class="chart-container">')
-                html_parts.append(f'<div class="chart-title">{chart_title}</div>')
-                html_parts.append(charts[chart_key].to_html(include_plotlyjs=False, div_id=f"{chart_key}-chart"))
-                html_parts.append('</div>')
-        
-        return ''.join(html_parts)
-    
+        tabs = []
+        for key, title in chart_titles.items():
+            fig = charts.get(key) if charts else None
+            if fig is None:
+                continue
+            body = fig.to_html(full_html=False, include_plotlyjs=False, div_id=f"{key}-chart",
+                               config={'responsive': True, 'displaylogo': False})
+            tabs.append((title, f'<div class="chart-container">{body}</div>', None))
+        return render_tabs('prc', tabs) if tabs else ''
+
     def _generate_analysis_table(self, analysis_df: pd.DataFrame) -> str:
-        """Generate detailed analysis table HTML"""
-        if analysis_df.empty:
+        """Holdings table with Signal/Stage chip filters and Action Center links."""
+        if analysis_df.empty or 'Symbol' not in analysis_df.columns:
             return ""
-        
-        # Select key columns for display
-        display_columns = ['Symbol', 'current_price', 'Profit_Loss_Pct', 'rsi', 'volatility', 'Allocation_Pct']
-        display_df = analysis_df[display_columns].copy()
-        
-        # Format values
-        display_df['current_price'] = display_df['current_price'].apply(lambda x: f"₹{x:.2f}")
-        display_df['Profit_Loss_Pct'] = display_df['Profit_Loss_Pct'].apply(lambda x: f"{x:.2f}%")
-        display_df['rsi'] = display_df['rsi'].apply(lambda x: f"{x:.1f}")
-        display_df['volatility'] = display_df['volatility'].apply(lambda x: f"{x:.2%}")
-        display_df['Allocation_Pct'] = display_df['Allocation_Pct'].apply(lambda x: f"{x:.2f}%")
-        
-        # Column headers
-        headers = {
-            'Symbol': 'Stock Symbol',
-            'current_price': 'Current Price',
-            'Profit_Loss_Pct': 'Return (%)',
-            'rsi': 'RSI',
-            'volatility': 'Volatility',
-            'Allocation_Pct': 'Allocation (%)'
-        }
-        
-        html = ['<div class="section">']
-        html.append('<h2>Detailed Stock Analysis</h2>')
-        html.append('<p class="sort-hint">Click any column header to sort</p>')
-        html.append('<div class="table-wrapper">')
-        html.append('<table>')
-        
-        # Table header
-        html.append('<thead><tr>')
-        for col in display_columns:
-            html.append(f'<th onclick="sortTable(this)">{headers[col]}</th>')
-        html.append('</tr></thead>')
-        
-        # Table body
-        html.append('<tbody>')
-        for _, row in display_df.iterrows():
-            html.append('<tr>')
-            for col in display_columns:
-                value = row[col]
-                css_class = 'neutral'
-                
-                if col == 'Profit_Loss_Pct' and '%' in str(value):
-                    pct_value = float(str(value).replace('%', ''))
-                    css_class = 'positive' if pct_value >= 0 else 'negative'
-                
-                html.append(f'<td class="{css_class}">{value}</td>')
-            html.append('</tr>')
-        html.append('</tbody>')
-        
-        html.append('</table>')
-        html.append('</div>')  # close table-wrapper
-        html.append('</div>')  # close section
-        
-        return ''.join(html)
-    
+        df = analysis_df
+        if 'volatility' in df.columns:
+            df = df.assign(volatility=self._vol_pct(df['volatility']))
+        price_col = 'CMP' if 'CMP' in df.columns else 'current_price' if 'current_price' in df.columns else None
+        alloc_col = 'Allocation_Pct' if 'Allocation_Pct' in df.columns else 'Percentage_Allocation' if 'Percentage_Allocation' in df.columns else None
+
+        def num(v):
+            v = pd.to_numeric(v, errors='coerce')
+            return None if pd.isna(v) else float(v)
+
+        def signed(v, suffix='%'):
+            return '—' if v is None else {'text': f'{v:+.2f}{suffix}', 'class': 'positive' if v >= 0 else 'negative'}
+
+        # (header, column, formatter)
+        spec = [
+            ('Price', price_col, lambda v: '—' if v is None else f'₹{v:,.2f}'),
+            ('Return %', 'Profit_Loss_Pct', signed),
+            ('P&L ₹', 'Profit/Loss', lambda v: '—' if v is None else {'text': f'{v:,.0f}', 'class': 'positive' if v >= 0 else 'negative'}),
+            ('Alloc %', alloc_col, lambda v: '—' if v is None else f'{v:.2f}'),
+            ('Score', 'Composite_Score', lambda v: '—' if v is None else f'{v:.0f}'),
+            ('TT', 'TT_Score', lambda v: '—' if v is None else f'{v:.0f}/8'),
+            ('RS', 'RS', lambda v: signed(v, '')),
+            ('1M %', '1M%', signed),
+            ('RSI', 'rsi' if 'rsi' in df.columns else 'RSI', lambda v: '—' if v is None else f'{v:.1f}'),
+            ('Volatility', 'volatility', lambda v: '—' if v is None else f'{v:.1f}%'),
+        ]
+        spec = [x for x in spec if x[1] and x[1] in df.columns]
+        has_stage, has_signal = 'Stage' in df.columns, 'Signal' in df.columns
+
+        columns = ['Symbol'] + [h for h, _, _ in spec]
+        if has_stage:
+            columns.insert(1, 'Stage')
+        if has_signal:
+            columns.insert(2 if has_stage else 1, 'Signal')
+
+        order = df.sort_values('Composite_Score', ascending=False) if 'Composite_Score' in df.columns else df
+        rows, attrs = [], []
+        stage_n, sig_n = {}, {}
+        for _, r in order.iterrows():
+            tags = []
+            row = [{'text': symbol_link(r['Symbol']), 'html': True}]
+            if has_stage:
+                st = int(r['Stage']) if pd.notna(r.get('Stage')) else 0
+                stage_n[st] = stage_n.get(st, 0) + 1
+                row.append({'text': f'S{st}' if st else '—', 'class': f'st{st}'})
+                tags.append(f's{st}')
+            if has_signal:
+                sig = str(r.get('Signal') or '')
+                if sig:
+                    sig_n[sig] = sig_n.get(sig, 0) + 1
+                    tags.append(_tag(sig))
+                row.append({'text': tag_pill(sig, SIGNAL_COLORS.get(sig, '#8b949e')) if sig else '', 'html': True})
+            row += [fmt(num(r.get(col))) for _, col, fmt in spec]
+            rows.append(row)
+            attrs.append({'data-tags': ' '.join(tags), 'data-sym': base_symbol(r['Symbol'])})
+
+        groups = []
+        if sig_n:
+            groups.append(('Signal', [(_tag(k), k, sig_n[k], SIGNAL_COLORS.get(k, '#8b949e'))
+                                      for k in SIGNAL_COLORS if k in sig_n]))
+        if stage_n:
+            groups.append(('Stage', [(f's{k}', f'S{k}', stage_n[k], STAGE_COLORS.get(k, '#8b949e'))
+                                     for k in sorted(stage_n) if k]))
+        bar = render_filter_bar('pr-holdings', groups) if groups else ''
+        return bar + render_table(columns, rows, table_id='pr-holdings', row_attrs=attrs)
+
     def _get_html_footer(self) -> str:
         """Get HTML footer"""
         return """
@@ -662,6 +481,15 @@ class HTMLReportGenerator:
 </body>
 </html>
 """
+
+
+STAGE_COLORS = {0: '#8b949e', 1: '#8b949e', 2: '#3fb950', 3: '#d29922', 4: '#f85149'}
+SIGNAL_COLORS = {'Strong Buy': '#3fb950', 'Buy': '#56d364', 'Hold': '#d29922', 'Sell': '#f0883e', 'Strong Sell': '#f85149'}
+
+
+def _tag(text) -> str:
+    return str(text).strip().lower().replace(' ', '-')
+
 
 if __name__ == "__main__":
     # Test the HTML report generator

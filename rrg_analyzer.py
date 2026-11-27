@@ -37,6 +37,7 @@ from config_manager import get_config
 from data_utils import safe_float
 from report_style import (
     get_base_css, get_sortable_table_js, get_nav_bar, get_how_it_works, render_table, html_escape,
+    symbol_link,
 )
 
 QUADRANTS = {
@@ -331,6 +332,8 @@ class RRGAnalyzer:
     Plotly.restyle(gd,{opacity:op});
   }
   window.addEventListener('load',()=>{
+    const qs=new URLSearchParams(location.search).get('s');
+    if(qs){const sb=document.getElementById('rrg-search'); if(sb){sb.value=qs;} st.q=qs.split(',').map(x=>x.trim().toUpperCase()).filter(Boolean);}
     apply();
     const gd=document.getElementById('rrg-chart'); if(!gd||!gd.on)return;
     gd.on('plotly_hover',e=>{clearTimeout(focusT);const i=e.points[0].curveNumber;focusT=setTimeout(()=>focus(i),60);});
@@ -411,7 +414,7 @@ class RRGAnalyzer:
             except (TypeError, ValueError):
                 st = '—'
             trows.append([
-                {'text': f"<b>{html_escape(h['symbol'])}</b>", 'html': True},
+                {'text': symbol_link(h['symbol']), 'html': True},
                 {'text': f"<span style='color:{color}'>{h['quadrant']}</span>", 'html': True},
                 {'text': f"{h['rs_ratio']:.2f}", 'class': _cls(h['rs_ratio'] - 100)},
                 {'text': f"{h['rs_momentum']:.2f}", 'class': _cls(h['rs_momentum'] - 100)},
