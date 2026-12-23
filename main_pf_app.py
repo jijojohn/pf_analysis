@@ -42,8 +42,8 @@ from minervini_analyzer import MinerviniAnalyzer
 
 def _default_portfolio_file() -> str:
     """Get portfolio filename from config.json."""
-    from config_manager import get_config
-    return get_config().get_setting('system_settings.portfolio_file', 'dpsr_report.xls.xlsx')
+    from config_manager import get_portfolio_file
+    return get_portfolio_file()
 
 
 class PortfolioApp:
@@ -248,32 +248,43 @@ class PortfolioApp:
                 return False
             
             # Portfolio summary from comprehensive dataset
+            cost_col = 'Buy_Price' if 'Buy_Price' in dataset.columns else 'Hold_Price'
+            known_cost = (pd.to_numeric(dataset[cost_col], errors='coerce').fillna(0) > 0
+                          if cost_col in dataset.columns else pd.Series(True, index=dataset.index))
+            known = dataset.loc[known_cost]
+            total_investment = float((known['DP_Bal'] * known[cost_col]).sum()) if len(known) else 0.0
+            known_current = float((known['DP_Bal'] * known['CMP']).sum()) if len(known) else 0.0
             portfolio_summary = {
                 'total_stocks': len(dataset),
-                'total_investment': (dataset['DP_Bal'] * dataset['Hold_Price']).sum(),
+                'total_investment': total_investment,
                 'current_value': (dataset['DP_Bal'] * dataset['CMP']).sum(),
-                'total_pnl': dataset['Profit/Loss'].sum(),
+                'total_pnl': float(pd.to_numeric(dataset['Profit/Loss'], errors='coerce').sum()),
+                'unknown_cost_count': int((~known_cost).sum()),
+                'unknown_cost_market_value': float((
+                    dataset.loc[~known_cost, 'DP_Bal'] * dataset.loc[~known_cost, 'CMP']
+                ).sum()),
                 'portfolio_return_pct': 0
             }
             
             if portfolio_summary['total_investment'] > 0:
                 portfolio_summary['portfolio_return_pct'] = (
-                    (portfolio_summary['current_value'] - portfolio_summary['total_investment']) / 
+                    (known_current - portfolio_summary['total_investment']) /
                     portfolio_summary['total_investment']
                 ) * 100
             
             # Performance analysis from comprehensive dataset
-            best_performer = dataset.loc[dataset['Profit/Loss'].idxmax()] if len(dataset) > 0 else {}
-            worst_performer = dataset.loc[dataset['Profit/Loss'].idxmin()] if len(dataset) > 0 else {}
+            pnl = pd.to_numeric(dataset['Profit/Loss'], errors='coerce')
+            best_performer = dataset.loc[pnl.idxmax()] if pnl.notna().any() else {}
+            worst_performer = dataset.loc[pnl.idxmin()] if pnl.notna().any() else {}
             
             performance = {
                 'best_performer': {
                     'symbol': best_performer.get('Symbol', 'N/A'),
-                    'return_pct': best_performer.get('Profit/Loss', 0) / best_performer.get('Hold_Price', 1) * 100 if 'Hold_Price' in best_performer and best_performer.get('Hold_Price', 0) > 0 else 0
+                    'return_pct': best_performer.get('Profit_Loss_Pct', 0)
                 },
                 'worst_performer': {
                     'symbol': worst_performer.get('Symbol', 'N/A'),
-                    'return_pct': worst_performer.get('Profit/Loss', 0) / worst_performer.get('Hold_Price', 1) * 100 if 'Hold_Price' in worst_performer and worst_performer.get('Hold_Price', 0) > 0 else 0
+                    'return_pct': worst_performer.get('Profit_Loss_Pct', 0)
                 }
             }
             
@@ -489,6 +500,7 @@ class PortfolioApp:
                         from data_fetcher import get_stock_data_smart
                         bench_df = get_stock_data_smart(
                             self.technical_analyzer.benchmark_config.rs_benchmark_index, force_update=False)
+                        self.benchmark_series = bench_df
                         self.comprehensive_dataset = enrich_dataset(
                             self.comprehensive_dataset, self.historical_data, bench_df,
                             getattr(self, 'portfolio_data', None))
@@ -555,21 +567,40 @@ class PortfolioApp:
             
             # Step 8: Generate Advanced Analysis Reports
             print("\n🚀 STEP 8: Generating Advanced Analysis Reports")
+            benchmark_series = getattr(self, 'benchmark_series', None)
+            primary_benchmark_series = benchmark_series
+            drag_risk_metrics = {}
             try:
+                if benchmark_series is None:
+                    from data_fetcher import get_stock_data_smart
+                    benchmark_series = get_stock_data_smart(
+                        self.technical_analyzer.benchmark_config.rs_benchmark_index,
+                        force_update=False)
+                    primary_benchmark_series = benchmark_series
+                primary_symbol = self.technical_analyzer.benchmark_config.primary_benchmark
+                rs_symbol = self.technical_analyzer.benchmark_config.rs_benchmark_index
+                if primary_symbol != rs_symbol:
+                    from data_fetcher import get_stock_data_smart
+                    primary_benchmark_series = get_stock_data_smart(primary_symbol, force_update=False)
                 # Portfolio Drag Analysis
                 print("\n🎯 Generating Portfolio Drag Analysis...")
                 from pf_drag_analyzer import PortfolioDragAnalyzer
-                drag_analyzer = PortfolioDragAnalyzer(self.comprehensive_dataset, self.historical_data)
+                drag_analyzer = PortfolioDragAnalyzer(
+                    self.comprehensive_dataset, self.historical_data,
+                    benchmark_data=primary_benchmark_series)
                 drag_report = drag_analyzer.generate_report()
                 if drag_report:
                     print(f"✅ Portfolio drag analysis report generated")
+                drag_risk_metrics = drag_analyzer.get_risk_metrics()
                 del drag_analyzer, drag_report
                 gc.collect()
                 
                 # Portfolio Optimization Report
                 print("\n🔬 Generating Portfolio Optimization Report...")
                 from pf_optimizer import PortfolioOptimizer
-                optimizer = PortfolioOptimizer(self.comprehensive_dataset, self.historical_data)
+                optimizer = PortfolioOptimizer(
+                    self.comprehensive_dataset, self.historical_data,
+                    benchmark_data=primary_benchmark_series)
                 opt_report = optimizer.generate_report()
                 if opt_report:
                     print(f"✅ Portfolio optimization report generated: {opt_report}")
@@ -586,7 +617,8 @@ class PortfolioApp:
                 # Performance Bar Chart Report
                 print("\n📊 Generating Performance Bar Chart Report...")
                 from performance_bar_report import PerformanceBarReport
-                perf_bar = PerformanceBarReport(self.comprehensive_dataset)
+                perf_bar = PerformanceBarReport(
+                    self.comprehensive_dataset, benchmark_data=benchmark_series)
                 perf_bar_report = perf_bar.generate_report()
                 if perf_bar_report:
                     print(f"✅ Performance bar chart generated: {perf_bar_report}")
@@ -609,14 +641,14 @@ class PortfolioApp:
             try:
                 if hasattr(self, 'comprehensive_dataset') and not self.comprehensive_dataset.empty:
                     # Load RS benchmark series once (cache-only) for relative analytics
-                    benchmark_series = None
-                    try:
+                    if benchmark_series is None:
+                      try:
                         from data_fetcher import get_stock_data_smart
                         bench_sym = self.technical_analyzer.benchmark_config.rs_benchmark_index
                         benchmark_series = get_stock_data_smart(bench_sym, force_update=False)
                         if benchmark_series is not None and benchmark_series.empty:
                             benchmark_series = None
-                    except Exception as be:
+                      except Exception as be:
                         print(f"⚠️  Benchmark series unavailable for analytics: {be}")
                         benchmark_series = None
 
@@ -637,7 +669,8 @@ class PortfolioApp:
 
                     # Signal Backtest (validates the approach with forward-return hit rates)
                     from backtest_engine import SignalBacktester
-                    backtester = SignalBacktester(self.historical_data)
+                    backtester = SignalBacktester(
+                        self.historical_data, benchmark_data=benchmark_series)
                     bt_path = backtester.generate_report()
                     if bt_path:
                         print(f"✅ Signal backtest: {bt_path}")
@@ -662,7 +695,8 @@ class PortfolioApp:
                     try:
                         from action_center import ActionCenter
                         ac_path = ActionCenter(self.comprehensive_dataset, self.historical_data,
-                                               benchmark_series).generate_report()
+                                               benchmark_series,
+                                               risk_metrics=drag_risk_metrics).generate_report()
                         if ac_path:
                             print(f"✅ Action Center: {ac_path}")
                     except Exception as ac_err:
@@ -712,6 +746,9 @@ class PortfolioApp:
                 print(f"   Portfolio Value: ₹{ps['current_value']:,.2f}")
                 print(f"   Total Return: {ps['portfolio_return_pct']:.2f}%")
                 print(f"   P&L: ₹{ps['total_pnl']:,.2f}")
+                if ps.get('unknown_cost_count'):
+                    print(f"   Cost basis unavailable: {ps['unknown_cost_count']} holdings "
+                          f"(₹{ps['unknown_cost_market_value']:,.2f} excluded from return %)")
             
             if hasattr(self, 'comprehensive_dataset') and 'Composite_Score' in self.comprehensive_dataset.columns:
                 avg_score = self.comprehensive_dataset['Composite_Score'].mean()

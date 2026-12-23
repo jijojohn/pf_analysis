@@ -132,11 +132,18 @@ class PerformanceTracker:
         df = self.dataset
         today_str = date.today().strftime('%Y-%m-%d')
 
-        # Basic portfolio metrics
-        total_investment = (df['DP_Bal'] * df['Hold_Price']).sum() if 'DP_Bal' in df.columns else 0
+        # Aggregate return is calculated only on known-cost positions. Unknown
+        # cost holdings still count toward the portfolio market value but cannot
+        # truthfully contribute to P&L/return.
+        cost_col = 'Buy_Price' if 'Buy_Price' in df.columns else 'Hold_Price'
+        cost = (pd.to_numeric(df[cost_col], errors='coerce')
+                if cost_col in df.columns else pd.Series(0.0, index=df.index))
+        known_cost = cost.gt(0)
+        total_investment = (df.loc[known_cost, 'DP_Bal'] * cost[known_cost]).sum() if 'DP_Bal' in df.columns else 0
+        known_current = (df.loc[known_cost, 'DP_Bal'] * df.loc[known_cost, 'CMP']).sum() if 'DP_Bal' in df.columns else 0
         current_value = (df['DP_Bal'] * df['CMP']).sum() if 'DP_Bal' in df.columns else 0
         total_pnl = df['Profit/Loss'].sum() if 'Profit/Loss' in df.columns else 0
-        ret_pct = ((current_value - total_investment) / total_investment * 100) if total_investment > 0 else 0
+        ret_pct = ((known_current - total_investment) / total_investment * 100) if total_investment > 0 else 0
 
         # Averages
         avg_rsi = df['RSI'].mean() if 'RSI' in df.columns else 50
@@ -171,6 +178,9 @@ class PerformanceTracker:
             'stock_count': len(df),
             'total_pnl': round(total_pnl, 2),
             'portfolio_return_pct': round(ret_pct, 2),
+            'unknown_cost_count': int((~known_cost).sum()),
+            'unknown_cost_market_value': round(float((df.loc[~known_cost, 'DP_Bal'] * df.loc[~known_cost, 'CMP']).sum()), 2)
+            if 'DP_Bal' in df.columns else 0.0,
             'avg_composite_score': round(avg_score, 1),
             'avg_rsi': round(avg_rsi, 1),
             'avg_sharpe': round(avg_sharpe, 2),

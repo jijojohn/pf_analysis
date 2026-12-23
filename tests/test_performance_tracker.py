@@ -50,3 +50,18 @@ def test_save_and_report_tabs(tracker):
     path = tracker.generate_report()
     html = open(path, encoding='utf-8').read()
     assert "data-tab-panel='pt:" in html and 'stageChart' in html and 'kpi-row' in html
+
+
+def test_aggregate_return_excludes_unknown_cost(comprehensive_dataset):
+    ds = comprehensive_dataset.assign(
+        DP_Bal=[10, 10, 100],
+        CMP=[120, 120, 100],
+        Hold_Price=[100, 0, 100],
+        Buy_Price=[100, 0, 100],
+        **{"Profit/Loss": [200, None, 0]},
+    )
+    m = pt.PerformanceTracker(ds)._compute_current_metrics()
+    # Known-cost rows: (1200 + 10000) current / 11000 invested = 1.818%
+    assert m['unknown_cost_count'] == 1
+    assert m['unknown_cost_market_value'] == 1200
+    assert m['portfolio_return_pct'] == round((11200 - 11000) / 11000 * 100, 2)

@@ -31,3 +31,5 @@ Thumbs.db
 
 # Performance history (generated at runtime)
 performance_history.json
+sector_catalog.json
+sector_catalog.json.tmp

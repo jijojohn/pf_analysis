@@ -40,8 +40,9 @@ from report_style import (get_base_css, get_sortable_table_js, get_nav_bar, get_
                           symbol_link, base_symbol, html_escape)
 
 TRADING_DAYS = 252
-RISK_FREE_RATE = 0.065          # India 10Y G-Sec / T-bill proxy
-PLOTLY_CDN = "https://cdn.plot.ly/plotly-2.35.2.min.js"
+RISK_FREE_RATE = float(get_config().get_setting(
+    'risk_metrics.sharpe_ratio.risk_free_rate', 0.065))
+PLOTLY_CDN = "https://cdn.plot.ly/plotly-3.1.0.min.js"
 DEFAULT_BENCHMARK = "^CRSLDX"
 
 SPIKE = dict(showspikes=True, spikemode='across', spikesnap='cursor', spikethickness=1,

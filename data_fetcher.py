@@ -350,6 +350,47 @@ def _get_yahoo_crumb_dynamic():
     _yahoo_session_cache['fetched'] = True
     return _FALLBACK_CRUMB, None
 
+
+def get_yahoo_company_profile(symbol: str) -> Dict[str, str]:
+    """Fetch Yahoo sector/industry metadata using the same crumb/session as OHLCV.
+
+    This is optional enrichment only. It never depends on or imports ``yfinance``.
+    The caller is responsible for persisting the result; failures are returned as
+    data instead of being disguised as a successful "Unclassified" value.
+    """
+    import requests
+    from urllib.parse import quote
+
+    crumb, cookies = _get_yahoo_crumb_dynamic()
+    url = f"https://query2.finance.yahoo.com/v10/finance/quoteSummary/{quote(symbol, safe='')}"
+    params = {
+        "modules": "assetProfile,quoteType",
+        "crumb": crumb,
+        "lang": "en-IN",
+        "region": "IN",
+        "corsDomain": "finance.yahoo.com",
+    }
+    headers = {
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    }
+    try:
+        time.sleep(1)
+        response = requests.get(url, headers=headers, params=params, cookies=cookies, timeout=15)
+        response.raise_for_status()
+        results = response.json().get("quoteSummary", {}).get("result") or []
+        if not results:
+            return {"sector": "", "industry": "", "error": "Yahoo returned no profile"}
+        result = results[0]
+        profile = result.get("assetProfile") or {}
+        quote_type = result.get("quoteType") or {}
+        return {
+            "sector": str(quote_type.get("sector") or profile.get("sector") or ""),
+            "industry": str(quote_type.get("industry") or profile.get("industry") or ""),
+        }
+    except (requests.RequestException, ValueError, KeyError) as exc:
+        return {"sector": "", "industry": "", "error": str(exc)}
+
 def _yahoo_finance_fetch(symbol: str, start_date: str, end_date: str, interval: str) -> pd.DataFrame:
     """Fetch stock data from Yahoo Finance API with dynamic crumb and fallback"""
     import requests
@@ -1242,14 +1283,15 @@ def calculate_percentage_change(new_value: float, old_value: float) -> float:
 def ensure_latest_data_for_portfolio(portfolio_file: str = None, force_update: bool = False) -> Dict[str, any]:
     """Streamlined function to ensure latest data for all portfolio symbols"""
     if portfolio_file is None:
-        from config_manager import get_config
-        portfolio_file = get_config().get_setting('system_settings.portfolio_file', 'dpsr_report.xls.xlsx')
+        from config_manager import get_portfolio_file
+        portfolio_file = get_portfolio_file()
     print("🎯 STREAMLINED DATA FETCH: Ensuring latest data for portfolio...")
     
     # Load portfolio to get symbols
     try:
         if portfolio_file.endswith('.xlsx') or portfolio_file.endswith('.xls'):
-            portfolio_data = pd.read_excel(portfolio_file)
+            from portfolio_importer import read_portfolio_excel
+            portfolio_data, _ = read_portfolio_excel(portfolio_file)
         else:
             portfolio_data = pd.read_csv(portfolio_file)
             
@@ -1328,7 +1370,8 @@ if __name__ == "__main__":
     
     # Test portfolio data fetch
     from config_manager import get_config
-    _pf = get_config().get_setting('system_settings.portfolio_file', 'dpsr_report.xls.xlsx')
+    from config_manager import get_portfolio_file
+    _pf = get_portfolio_file()
     if os.path.exists(_pf):
         result = ensure_latest_data_for_portfolio()
         print(f"🎯 Portfolio data fetch result: {result}")

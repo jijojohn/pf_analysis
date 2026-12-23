@@ -635,19 +635,27 @@ class TechnicalAnalyzer:
                 else:
                     sma_200_slope = 0.0
                 
-                # Portfolio-specific data
-                dp_bal = stock.get('DP Bal', 0)
-                hold_price = stock.get('Hold Price', current_price)
-                # Use Buy Price if available, otherwise use Hold Price
-                buy_price = stock.get('Buy Price', hold_price)
-                # Updated calculation as requested: DP Balance x (CMP - Buy Price)
-                profit_loss = dp_bal * (current_price - buy_price)
+                # Canonical columns are produced by portfolio_importer.py for every
+                # supported Excel layout.
+                dp_bal = stock.get('DP_Bal', 0)
+                hold_price = stock.get('Hold_Price', 0)
+                buy_price = stock.get('Buy_Price', hold_price)
+                has_cost = buy_price is not None and not pd.isna(buy_price) and buy_price > 0
+                profit_loss = (dp_bal * (current_price - buy_price)) if has_cost else np.nan
                 mkt_value = dp_bal * current_price  # DP Balance x CMP
                 hold_value = dp_bal * hold_price
                 
-                # Calculate percentage allocation (assuming total portfolio value)
-                total_portfolio_value = portfolio_data['Mkt Value'].sum() if 'Mkt Value' in portfolio_data.columns else 100000
-                percentage_allocation = (mkt_value / total_portfolio_value) * 100
+                # Allocation is recalculated from current cached closes by
+                # forward_metrics.py. This first-pass value is only used if no
+                # current-price allocation can be completed later.
+                if 'Mkt_Value' in portfolio_data.columns:
+                    total_portfolio_value = portfolio_data['Mkt_Value'].sum()
+                elif 'Mkt Value' in portfolio_data.columns:
+                    total_portfolio_value = portfolio_data['Mkt Value'].sum()
+                else:
+                    total_portfolio_value = (portfolio_data['DP_Bal'] * portfolio_data['Hold_Price']).sum()
+                percentage_allocation = ((mkt_value / total_portfolio_value) * 100
+                                         if total_portfolio_value > 0 else 100 / len(portfolio_data))
                 
                 # Technical indicators using existing methods
                 analysis = self.analyze_stock(price_data, symbol)
@@ -720,11 +728,11 @@ class TechnicalAnalyzer:
                     'SMA150': round(sma_150, 2) if not pd.isna(sma_150) else current_price,
                     'SMA200': round(sma_200, 2) if not pd.isna(sma_200) else current_price,
                     'SMA200_Slope': round(sma_200_slope, 4),
-                    'DP_Bal': int(dp_bal) if not pd.isna(dp_bal) else 0,
+                    'DP_Bal': round(float(dp_bal), 4) if not pd.isna(dp_bal) else 0.0,
                     'Hold_Price': round(hold_price, 2),
                     'Buy_Price': round(buy_price, 2),
                     'Percentage_Allocation': round(percentage_allocation, 2),
-                    'Profit/Loss': round(profit_loss, 2),
+                    'Profit/Loss': round(profit_loss, 2) if not pd.isna(profit_loss) else np.nan,
                     'Standard_Deviation': round(standard_deviation, 2),
                     'Sharpe_Ratio': round(sharpe_ratio, 2),
                     'Sortino_Ratio': round(sortino_ratio, 2),
@@ -771,13 +779,13 @@ class TechnicalAnalyzer:
             dataset['volatility'] = dataset['Standard_Deviation']  # Volatility
             dataset['Allocation_Pct'] = dataset['Percentage_Allocation']  # Allocation percentage
             
-            # Calculate Profit/Loss percentage for HTML reports
-            # Correct formula: ((CMP - Hold_Price) / Hold_Price) × 100
+            # Cost-basis P&L uses Buy_Price when present. Unknown/zero cost is NaN,
+            # never silently presented as a zero-cost position with 100% return.
             if 'CMP' in dataset.columns and 'Hold_Price' in dataset.columns and 'DP_Bal' in dataset.columns:
-                # Avoid division by zero
+                cost_col = 'Buy_Price' if 'Buy_Price' in dataset.columns else 'Hold_Price'
                 dataset['Profit_Loss_Pct'] = dataset.apply(
-                    lambda row: ((row['CMP'] - row['Hold_Price']) / row['Hold_Price']) * 100 
-                    if row['Hold_Price'] > 0 else 0, 
+                    lambda row: ((row['CMP'] - row[cost_col]) / row[cost_col]) * 100
+                    if row[cost_col] > 0 else np.nan,
                     axis=1
                 )
             else:

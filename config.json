@@ -3,6 +3,7 @@
     "portfolio_file": "dpsr_report.xls.xlsx",
     "cache_directory": "price_cache",
     "reports_directory": "reports",
+    "default_exchange": "NS",
     "data_retention_years": 5,
     "auto_update_data": true
   },
@@ -91,7 +92,7 @@
       "rolling_window": 30
     },
     "sharpe_ratio": {
-      "risk_free_rate": 0.06,
+      "risk_free_rate": 0.065,
       "annualization_factor": 252
     },
     "max_drawdown": {
@@ -202,11 +203,23 @@
       63
     ],
     "rsi_period": 14,
-    "rsi_oversold": 30
+    "rsi_oversold": 30,
+    "event_cooldown": 10
+  },
+  "minervini_settings": {
+    "min_above_52w_low": 30,
+    "max_below_52w_high": 25,
+    "sma200_trend_days": 22,
+    "sma200_flat_band": 0.5
   },
   "sector_settings": {
     "default_sector": "Unclassified",
-    "sector_map": {}
+    "sector_map": {},
+    "catalog_file": "sector_catalog.json",
+    "catalog_seed_files": [
+      "dpsr_report.xls.xlsx"
+    ],
+    "auto_lookup_online": false
   },
   "rebalance_settings": {
     "exit_score": 35,

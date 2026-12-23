@@ -29,7 +29,7 @@ run.sh -> venv activation -> verify_data_freshness.py -> update_portfolio_data.p
   STEP 4: Minervini stage analysis (minervini_analyzer.py) + composite scoring (stock_scorer.py) + signals (signal_engine.py)
   STEP 5: create Plotly visualizations
   STEP 6: main portfolio report (html_report_generator.py)
-  STEP 7: ~57 filtered reports (interactive_filter.py) -- includes 6 Minervini + 4 HH/HL swing filters
+  STEP 7: 40 focused filtered reports + filter_manifest JSON (interactive_filter.py)
   STEP 8: advanced reports
      - pf_drag_analyzer.py -> portfolio_drag_analysis_YYYYMMDD.html
      - pf_optimizer.py -> portfolio_optimization_report_YYYYMMDD.html
@@ -40,8 +40,8 @@ run.sh -> venv activation -> verify_data_freshness.py -> update_portfolio_data.p
      - backtest_engine.py -> signal_backtest_YYYYMMDD.html
      - sector_analyzer.py -> sector_rotation_YYYYMMDD.html
      - rebalance_advisor.py -> rebalance_suggestions_YYYYMMDD.html
-     - momentum_rotation.py -> momentum_rotation_YYYYMMDD.html
      - rrg_analyzer.py -> rrg_analysis_YYYYMMDD.html
+     - action_center.py -> action_center_YYYYMMDD.html + action_summary_YYYYMMDD.json
      - performance_tracker.py -> performance_trend_YYYYMMDD.html
      - report_documentation.py -> reports_documentation_YYYYMMDD.html
   STEP 9: master index (master_report_generator.py -> reports/index.html)
@@ -54,7 +54,7 @@ run.sh -> venv activation -> verify_data_freshness.py -> update_portfolio_data.p
 | `main_pf_app.py`             | Main orchestrator -- 9-step pipeline                                                                                                                            |
 | `technical_indicators.py`    | All technical indicator calculations; builds comprehensive dataset per stock                                                                                    |
 | `html_report_generator.py`   | Main portfolio HTML report with Plotly charts                                                                                                                   |
-| `interactive_filter.py`      | ~55+ filter criteria; generates per-filter HTML reports (MA, RS, volume, 52w, Minervini, HH/HL swing)                                                           |
+| `interactive_filter.py`      | 40 focused filters + category/polarity manifest; tabbed/filterable reports                                                           |
 | `stock_scorer.py`            | Composite scoring (0-100) across 5 categories: RS, Trend, Momentum (Minervini stage-based), Risk, Value/Volume                                                  |
 | `signal_engine.py`           | Strong Buy / Buy / Hold / Sell / Strong Sell signals -- stage-aware (Buy requires Stage 1/2)                                                                    |
 | `minervini_analyzer.py`      | 4-stage classification, 8-point Trend Template, stage analysis report                                                                                           |
@@ -63,15 +63,19 @@ run.sh -> venv activation -> verify_data_freshness.py -> update_portfolio_data.p
 | `portfolio_health.py`        | Traffic-light health dashboard, HHI concentration, momentum health                                                                                              |
 | `alert_engine.py`            | Critical/Warning/Info alerts: MA crossovers, volume spikes, drawdowns, RSI 70/30 crossings, golden/death cross, benchmark-relative drawdown, RS momentum fading |
 | `backtest_engine.py`         | Replays event-based entry setups (SMA50/200 reclaim, golden cross, RSI bounce) and reports forward-return win rate / expectancy                                 |
-| `sector_analyzer.py`         | Groups holdings by `config.json` sector_map; sector leaderboard + stage distribution (Unclassified fallback)                                                    |
+| `sector_analyzer.py`         | Uses workbook Industry/config/local catalog; sector RRG + stage distribution                                                    |
 | `rebalance_advisor.py`       | Concrete EXIT/TRIM/ADD/HOLD deltas with target allocations; redistributes freed capital to ADD candidates by score                                              |
-| `momentum_rotation.py`       | RRG-style quadrants (Leading/Weakening/Improving/Lagging) from RS + RS_Trend                                                                                    |
+                                                                                    |
 | `rrg_analyzer.py`            | Weekly JdK RRG vs NIFTY 500: RS-Ratio=100+z(RS,14W), RS-Mom=100+z(ROC1(RS-Ratio),14W); 3/6W tails; heading, velocity, transitions, regime |
+| `portfolio_importer.py`      | Auto-detects XLSX/XLS header rows; strict canonical symbol/quantity/cost normalization |
+| `sector_resolver.py`         | Industry from config/row/local workbook/catalog/optional Yahoo metadata (no `yfinance`) |
+| `forward_metrics.py`         | Market-value weights, chandelier stops, pivots, volatility contraction, 12-1 momentum, stage transitions, weekly RRG |
+| `action_center.py`           | One prioritized view with cross-report drill links |
 | `data_utils.py`              | Centralized data cleaning helpers: `clean_close_nan()`, `safe_float()`                                                                                          |
 | `performance_tracker.py`     | Persists metrics per run to `performance_history.json`; trend charts                                                                                            |
 | `master_report_generator.py` | Generates `reports/index.html` -- central dashboard with filter count badges                                                                                    |
 | `report_documentation.py`    | Full guide to all reports, indicators, calculations                                                                                                             |
-| `report_style.py`            | Shared dark-theme CSS, sortable-table JS, nav bar, "How It Works" helpers, `render_table()` + `html_escape()`                                                   |
+| `report_style.py`            | Shared dark-theme CSS plus tabs, chips, KPIs, tags, sortable-table and cross-link helpers                                                   |
 | `config_manager.py`          | Loads/manages `config.json` -- all configurable thresholds and parameters                                                                                       |
 | `data_fetcher.py`            | Yahoo Finance API with smart incremental caching, NSE/BSE fallback, NaN close cleanup                                                                           |
 | `update_portfolio_data.py`   | Standalone script to update portfolio + benchmark data                                                                                                          |
@@ -94,6 +98,7 @@ run.sh -> venv activation -> verify_data_freshness.py -> update_portfolio_data.p
 - **Extension:** DMA200_Extension_Pct
 - **Period Returns:** 1W%, 1M%, 3M%, 6M%, 1Y% (trading-day lookback: 5/21/63/126/252)
 - **Swing Pattern:** HH (Higher High), HL (Higher Low), Swing_Trend (Bullish/Bearish/Weakening/Topping)
+- **Forward metrics:** Industry, Market_Value, Weight_%, Weight_vs_EW, ATR_%, Stop_Level/Risk_To_Stop_%, Stop_Breached_Days, Pivot_High/Dist_To_Pivot_%, Vol_Contraction, Mom_12_1_%, Days_Below_SMA50/200, Stage_5D/21D/Stage_Change(_Age), RS_Ratio, RS_Momentum, RRG_Quadrant/Heading/Quadrant_3W
 
 #### TradingView-compatible formulas
 
@@ -121,6 +126,7 @@ All indicators use TradingView-compatible formulas. Any future indicator additio
 - Responsive design: `@media` breakpoints at 768px and 480px (mobile-friendly)
 - All reports have nav bar linking back to `reports/index.html`
 - Reports include "How This Report Works" collapsible section
+- Prefer shared `render_tabs`, `render_filter_bar`, `render_kpis`, `tag_pill`, and `render_table(table_id=, row_attrs=)` for dense reports. Symbols should link to the Action Center via `symbol_link()`.
 - Plotly charts: `template='plotly_dark'`, `paper_bgcolor='#161b22'`, `plot_bgcolor='#0d1117'`, `font(color='#c9d1d9')`, `hovermode='closest'` with crosshair spikes (`showspikes=True, spikemode='across', spikesnap='cursor', spikethickness=1, spikedash='dot', spikecolor='#8b949e'`), legend `bgcolor='rgba(22,27,34,0.9)'`
 - All report `generate_report()` methods return the **filename** (not HTML content) -- `main_pf_app.py` must NEVER print return values in f-strings
 
@@ -138,7 +144,10 @@ All indicators use TradingView-compatible formulas. Any future indicator additio
 
 ### Data flow overview
 
-- **Portfolio symbols**: sourced from `config.json -> system_settings.portfolio_file` Excel file (config-driven, not hardcoded)
+- **Portfolio input**: `system_settings.portfolio_file` may be either the original DPSR layout or another XLSX (including `Holding_Report.xlsx` with a blank/title row). `portfolio_importer.py` detects the header row and normalizes aliases.
+- `./run.sh --portfolio FILE` overrides the configured workbook for one run across verify/update/report phases.
+- **Required holdings fields**: Symbol/ScripCode + quantity (`Net Bal` preferred when present, otherwise DP Bal/Qty/Quantity). Cost is optional; do not fabricate it. `Cost_Basis_Available=False` and P&L=NaN are the safe fallback.
+- **Industry resolution**: `sector_map` -> workbook `Industry` -> `sector_catalog.json` seeded from `catalog_seed_files` -> optional Yahoo quote metadata. Reports-only never performs online sector lookup. `./run.sh --refresh-sectors` or `auto_lookup_online=true` uses the existing crumb/requests path, never `yfinance`.
 - **Cache**: per-symbol pickle files in `price_cache/{BASE_SYMBOL}_data.pkl` (exchange suffix stripped) -- single source of truth
 - **Analysis pipeline** (`main_pf_app.py`): reads cache only -- zero network calls during analysis
 - **Data update** (`update_portfolio_data.py`): calls `get_stock_data_smart()` per symbol, writes to cache
@@ -217,7 +226,7 @@ NaN close rows (from incomplete market-open fetches) are dropped at every layer:
 
 - 4-stage stock cycle: Basing (1) -> Advancing (2) -> Topping (3) -> Declining (4)
 - 8-point Trend Template screening using SMA 50/150/200, 52wH/52wL, RS
-- Stage-based scoring in momentum category of Composite Scorer (replaces RSI in scoring)
+- Momentum scoring uses Minervini stage/TT + weekly RRG quadrant/heading + volatility contraction; RSI and 1-day change are not scored.
 - Signal engine requires Stage 1/2 for Buy signals; Stage 3/4 generate bearish factors
 - Alert engine: Stage 4 = Critical, Stage 3 = Warning, Stage 2 TT7+ = Info
 - 6 Minervini filters in `interactive_filter.py` (Stage 1/2/3/4, TT 6+, TT 7+)

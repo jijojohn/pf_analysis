@@ -214,16 +214,41 @@ class ReportDocumentationGenerator:
         """Create documentation for main portfolio reports"""
         return """
         <div class="report-card special">
-            <div class="report-title">🎯 Portfolio Drag Analysis (Interactive)</div>
+            <div class="report-title">📥 Supported Portfolio Excel Inputs</div>
+            <div class="report-purpose">Schema-safe loading for the original DPSR workbook and other holdings exports such as Holding_Report.xlsx</div>
+            <ul>
+                <li><strong>Header detection:</strong> the importer scans the first workbook rows and sheets; a blank/title row is safe (Holding_Report uses the real header on Excel row 2).</li>
+                <li><strong>Required:</strong> Symbol/ScripCode plus quantity. Net Bal is preferred when present (total including receivable/client balance), then DP Bal / Qty / Quantity. Quantity is never fabricated; malformed/missing quantity rejects the file.</li>
+                <li><strong>Cost basis:</strong> Hold Price / average buy price is optional. Missing or zero cost remains unavailable (NaN in P&amp;L), not 0% return or a default ₹100.</li>
+                <li><strong>Industry:</strong> explicit config sector_map → workbook Industry → sector_catalog.json seeded from the original workbook → optional Yahoo quote metadata. Reports-only performs no network sector lookup.</li>
+                <li><strong>Explicit online refresh:</strong> <code>./run.sh --refresh-sectors</code>. This uses the existing requests/crumb path, never the <code>yfinance</code> module.</li>
+                <li><strong>Switch formats:</strong> persistently set <code>system_settings.portfolio_file</code> in config.json, or use <code>./run.sh --reports-only --portfolio Holding_Report.xlsx</code> for one run.</li>
+            </ul>
+        </div>
+
+        <div class="report-card" style="border-left-color:#f85149">
+            <div class="report-title">🎯 Action Center (Start Here)</div>
+            <div class="report-purpose">One prioritized row per holding across alerts, rebalance, stage, weekly RRG, stop risk and setup quality</div>
+            <ul>
+                <li><strong>Act now:</strong> fresh/material critical events and P1 actions, ordered by urgency × capital.</li>
+                <li><strong>Exit backlog:</strong> Stage 4 / Strong Sell / breached stop; work P1 → P3.</li>
+                <li><strong>Protect:</strong> trims, profit at risk, fresh Stage 3/stop/leadership deterioration.</li>
+                <li><strong>Opportunities:</strong> Stage 1/2 ADDs, pivot/volatility contraction setups and RRG Improving heading NE.</li>
+                <li><strong>Cross-links:</strong> 🔄 RRG, 🚨 Alerts and ⚖️ Rebalance open pre-filtered to the selected symbol.</li>
+            </ul>
+        </div>
+
+        <div class="report-card special">
+            <div class="report-title">🧲 Portfolio Drag & Risk Contribution</div>
             <div class="report-purpose">Identify which stocks are negatively impacting your portfolio performance</div>
             
             <h4>📋 Purpose & Benefits</h4>
             <div class="benefits-list">
                 <ul>
                     <li>Identify underperforming stocks that drag down overall returns</li>
-                    <li>Interactive deselection to see real-time portfolio improvement</li>
+                    <li>Leave-one-out 1Y / 3M impact using today’s market-value weights</li>
                     <li>Comprehensive drawdown analysis for each stock</li>
-                    <li>Visual comparison of individual vs portfolio impact</li>
+                    <li>Weekly beta/downside beta vs NIFTY 500, MCTR and risk-contribution decomposition</li>
                     <li>Data-driven decision making for portfolio cleanup</li>
                 </ul>
             </div>
@@ -246,9 +271,10 @@ class ReportDocumentationGenerator:
                 
                 <p><em>Note: Classification is relative to portfolio average. A profitable stock can still be a DRAGGER if it underperforms the average.</em></p>
                 
-                <strong>Return Calculation:</strong>
+                <strong>Return / impact calculation:</strong>
                 <div class="formula">
-                    Stock_Return_% = ((Current_Price - Hold_Price) / Hold_Price) × 100
+                    Stock_Return_% = ((Current_Price - Buy_Price) / Buy_Price) × 100
+                    If Buy_Price <= 0: Profit_Loss_Pct = N/A (not fabricated)
                 </div>
                 
                 <strong>Portfolio Impact Calculation:</strong>
@@ -270,7 +296,7 @@ class ReportDocumentationGenerator:
             <h4>📊 How to Use</h4>
             <p>1. <strong>Review Classification:</strong> Identify Helpers (outperformers) vs Draggers (underperformers)</p>
             <p>2. <strong>Analyze Performance Gap:</strong> Check outperformance/underperformance scores</p>
-            <p>3. <strong>Interactive Deselection:</strong> Click stock legends to see real-time portfolio recalculation</p>
+            <p>3. <strong>Risk contribution:</strong> prioritize names where risk contribution materially exceeds current weight.</p>
             <p>4. <strong>Action on Draggers:</strong> Focus on stocks underperforming by >5% (action required)</p>
             <p>5. <strong>Monitor Helpers:</strong> Consider increasing allocation to strong helpers (>10% outperformance)</p>
             <p>6. <strong>Drawdown Assessment:</strong> Review drawdown metrics for additional risk context</p>
@@ -329,13 +355,13 @@ class ReportDocumentationGenerator:
                 <strong>Modern Portfolio Theory Optimization:</strong>
                 <div class="formula">
                     Maximize: Sharpe_Ratio = (Portfolio_Return - Risk_Free_Rate) / Portfolio_Volatility
-                    Subject to: Sum(Weights) = 1, Weights >= 0, Max_Weight <= 30%
+                    Subject to: Sum(Weights) = 1, Weights >= 0, Max_Weight <= 10%
                 </div>
                 
                 <strong>Risk Metrics:</strong>
                 <div class="formula">
                     Volatility = Std_Dev(Daily_Returns) * sqrt(252)
-                    Beta = Covariance(Stock, Portfolio) / Variance(Portfolio)
+                    Beta = Covariance(Weekly Stock, NIFTY 500) / Variance(Weekly NIFTY 500)
                     VaR_95 = 5th_Percentile(Daily_Returns)
                     Sharpe_Ratio = (Mean_Return - Risk_Free_Rate) / Volatility
                 </div>
@@ -343,9 +369,9 @@ class ReportDocumentationGenerator:
                 <strong>Alternative Allocation Strategies:</strong>
                 <ul>
                     <li><strong>Equal Weight:</strong> 1/N allocation for each stock</li>
-                    <li><strong>Risk Parity:</strong> Inverse volatility weighting</li>
-                    <li><strong>Momentum:</strong> Based on recent performance</li>
-                    <li><strong>Value:</strong> Based on distance from 52-week high</li>
+                    <li><strong>Inverse volatility:</strong> lower-volatility holdings receive more weight</li>
+                    <li><strong>Momentum:</strong> 12-1 return factor, excluding the latest month</li>
+                    <li><strong>Blended:</strong> ⅓ Max-Sharpe + ⅓ Min-Variance + ⅓ Inverse-Vol</li>
                     <li><strong>Low Volatility:</strong> Favor lower volatility stocks</li>
                 </ul>
             </div>
@@ -421,8 +447,8 @@ class ReportDocumentationGenerator:
                 <ul>
                     <li><strong>Stage 1 — Basing:</strong> Price consolidating near SMA200, MAs flattening. Watch for breakout. Score contribution: Low</li>
                     <li><strong>Stage 2 — Advancing:</strong> Bullish MA stack (SMA50 > SMA150 > SMA200), strong trend. <em>BUY ZONE</em>. Score: High</li>
-                    <li><strong>Stage 3 — Topping:</strong> MAs converging, price below SMA50, momentum fading. Take profits. Score: Minimal</li>
-                    <li><strong>Stage 4 — Declining:</strong> Bearish MA stack, price below all MAs. <em>EXIT/AVOID</em>. Score: Zero</li>
+                    <li><strong>Stage 3 — Topping:</strong> prior uptrend structure, SMA200 flat/not falling, and price below SMA50 or SMA200 flat.</li>
+                    <li><strong>Stage 4 — Declining:</strong> price below a falling SMA200 and below SMA50. <em>EXIT/AVOID</em>.</li>
                 </ul>
             </div>
             
@@ -434,7 +460,7 @@ class ReportDocumentationGenerator:
                     3. SMA200 trending up ≥1 month (slope > 0%)<br>
                     4. SMA50 > SMA150 AND SMA50 > SMA200<br>
                     5. Price > SMA50<br>
-                    6. Price ≥25% above 52-week Low<br>
+                    6. Price ≥30% above 52-week Low<br>
                     7. Price within 25% of 52-week High<br>
                     8. RS > 0 (outperforming NIFTY 500)
                 </div>
@@ -460,46 +486,46 @@ class ReportDocumentationGenerator:
             <h4>📋 How Health Score Works</h4>
             <div class="benefits-list">
                 <ul>
-                    <li><strong>Green (≥ 65):</strong> Healthy portfolio — majority outperforming, good risk-adjusted returns</li>
-                    <li><strong>Yellow (40-64):</strong> Mixed health — some concerns need monitoring</li>
-                    <li><strong>Red (< 40):</strong> Needs attention — multiple risk factors present</li>
+                    <li><strong>Green holding:</strong> Stage 2, score ≥60 and close above the chandelier stop</li>
+                    <li><strong>Yellow holding:</strong> mixed/intermediate state</li>
+                    <li><strong>Red holding:</strong> Stage 4, or Stage 3 below the chandelier stop</li>
                 </ul>
             </div>
             
             <h4>📊 Metrics Tracked</h4>
             <ul>
-                <li><strong>Concentration Risk:</strong> Herfindahl-Hirschman Index (HHI), top-3 allocation %</li>
-                <li><strong>Momentum Health:</strong> % above Weekly EMA 21, % above SMA 200, % with positive RS</li>
-                <li><strong>Risk Alerts:</strong> Stocks with negative Sharpe, high drawdown, average Sortino</li>
+                <li><strong>Concentration:</strong> HHI, effective N, maximum vs equal weight, top sector</li>
+                <li><strong>Forward exposure:</strong> capital by Stage, weekly RRG quadrant, and below the chandelier stop</li>
+                <li><strong>Fresh breakdown capital:</strong> new Stage 3/4 and stop breaches within the configured event window</li>
             </ul>
         </div>
         
         <div class="report-card" style="border-left-color:#f44336">
             <div class="report-title">🚨 Alert Conditions Report</div>
-            <div class="report-purpose">Scans portfolio for critical threshold breaches requiring immediate attention</div>
+            <div class="report-purpose">Consolidated, de-noised alerts: fresh breakdowns, exit backlog, and forward opportunities</div>
             
             <h4>📋 Alert Types</h4>
             <div class="benefits-list">
                 <ul>
-                    <li><strong>Stage 4 — Declining (Critical):</strong> Bearish MA stack, downtrend confirmed. Exit immediately</li>
-                    <li><strong>Stage 3 — Topping (Warning):</strong> Distribution phase, MAs converging. Take profits</li>
+                    <li><strong>New Stage 4:</strong> Critical only when the transition is fresh; chronic Stage 4 becomes an exit-backlog Warning</li>
+                    <li><strong>Fresh Stage 3 / stop breach:</strong> protect capital and tighten/break the stop</li>
                     <li><strong>Stage 2 — Prime Uptrend (Info):</strong> Full Trend Template (7+/8). Strong buy setup</li>
                     <li><strong>MA Crossovers (event-based):</strong> Price reclaiming/losing SMA 50 or SMA 200 between the last two sessions</li>
                     <li><strong>Golden / Death Cross:</strong> SMA 50 crossing above/below SMA 200</li>
                     <li><strong>RSI 70 / 30 crossings:</strong> Overbought roll-over or oversold bounce triggers</li>
-                    <li><strong>RS Momentum Fading:</strong> RS still positive but trend turning down in Stage 2/3</li>
-                    <li><strong>Benchmark-Relative Drawdown:</strong> Stock lagging the benchmark drawdown by &gt; 10pp</li>
-                    <li><strong>High Drawdown:</strong> 52wHCh% below the configured threshold</li>
-                    <li><strong>Volume Spikes:</strong> Relative Volume ≥ 3x average</li>
-                    <li><strong>Risk Deterioration:</strong> Both Sharpe and Sortino negative</li>
+                    <li><strong>Leadership fading:</strong> weekly RRG Leading → Weakening in 3 weeks with a south/west heading</li>
+                    <li><strong>Breakout setup:</strong> near pivot, volatility contraction, Stage 1/2, stop intact</li>
+                    <li><strong>Removed as alarms:</strong> static 52w drawdown, negative Sharpe/Sortino and ±2% MA proximity — kept as context only</li>
+                    <li><strong>Volume thrust:</strong> high relative volume on an up day in Stage 1/2</li>
+                    <li><strong>Consolidation:</strong> one row per stock; highest severity wins and types become chips</li>
                 </ul>
             </div>
             
             <h4>⚡ Severity Levels</h4>
             <ul>
-                <li><strong>🔴 Critical:</strong> Immediate action required (RSI extremes, high drawdown)</li>
-                <li><strong>🟡 Warning:</strong> Monitor closely (MA crossovers, risk deterioration)</li>
-                <li><strong>🔵 Info:</strong> Awareness items (contrarian opportunities)</li>
+                <li><strong>🔴 Critical:</strong> fresh Stage 4, fresh Stop Breach in Stage 3, or a material Stage-4 position</li>
+                <li><strong>🟡 Warning:</strong> chronic/recent Stage 4, topping, stop/SMA loss, leadership fading</li>
+                <li><strong>🔵 Info:</strong> setups and positive rotation (breakout, RRG Improving NE, prime Stage 2)</li>
             </ul>
         </div>
         
@@ -521,6 +547,8 @@ class ReportDocumentationGenerator:
                 <li><strong>Win Rate:</strong> % of triggers with a positive forward return</li>
                 <li><strong>Avg / Median Return:</strong> typical outcome at each horizon</li>
                 <li><strong>Expectancy:</strong> P(win)×avgWin + P(loss)×avgLoss — positive = an edge</li>
+                <li><strong>Excess vs NIFTY 500:</strong> stock forward return minus benchmark return over the same dates</li>
+                <li><strong>Overlap / samples:</strong> same setup cannot re-trigger within 10 trading days; fewer than 20 trades is flagged weak evidence</li>
             </ul>
             <p><em>Caveat:</em> ignores slippage, costs and survivorship — directional evidence, not a guarantee.</p>
         </div>
@@ -532,13 +560,13 @@ class ReportDocumentationGenerator:
             <h4>📋 What It Shows</h4>
             <div class="benefits-list">
                 <ul>
-                    <li><strong>Sector leaderboard</strong> ranked by average Relative Strength</li>
+                    <li><strong>Sector RRG</strong> — allocation-weighted weekly RS-Ratio / RS-Momentum vs NIFTY 500</li>
                     <li><strong>Avg score, P/L and allocation</strong> per sector</li>
-                    <li><strong>Minervini stage distribution</strong> (bullish Stage 1/2 vs bearish Stage 3/4) per sector</li>
+                    <li><strong>Stage-4 capital</strong>, fresh stage changes and Minervini stage distribution by sector</li>
                 </ul>
             </div>
             <h4>⚙️ Configuration</h4>
-            <p>Sectors come from <code>config.json → sector_settings.sector_map</code> ({"RELIANCE": "Energy", …}). Unmapped symbols fall back to "Unclassified", so the report degrades gracefully when the map is empty.</p>
+            <p>Sector resolution is <code>sector_map</code> override → workbook Industry → local catalog/seed workbook → optional Yahoo quote metadata. Missing values become “Unclassified” without failing the report.</p>
         </div>
         
         <div class="report-card" style="border-left-color:#ff9800">
@@ -548,8 +576,8 @@ class ReportDocumentationGenerator:
             <h4>📋 Action Rules (all configurable)</h4>
             <div class="benefits-list">
                 <ul>
-                    <li><strong>EXIT:</strong> Stage 4, a Sell/Strong Sell signal, or composite score below exit threshold</li>
-                    <li><strong>TRIM:</strong> Stage 3, or an overweight position with a mediocre score</li>
+                    <li><strong>EXIT:</strong> Stage 4/Strong Sell, Sell with breached stop, or score below exit threshold. Stage 4 with RRG Leading/Improving heading NE and stop intact becomes TRIM.</li>
+                    <li><strong>TRIM:</strong> Stage 3, Sell with intact stop, or >2× equal weight with mediocre score; P1/P2/P3 priority.</li>
                     <li><strong>ADD:</strong> Stage 1/2 + Buy/Strong Buy, underweight, with a strong score</li>
                     <li><strong>HOLD:</strong> everything else</li>
                 </ul>
@@ -558,23 +586,7 @@ class ReportDocumentationGenerator:
             <p>Capital freed by exits/trims flows to ADD candidates in proportion to composite score, capped per position. <em>Advisory only</em> — ignores taxes, lot sizes and liquidity.</p>
         </div>
         
-        <div class="report-card" style="border-left-color:#3f51b5">
-            <div class="report-title">🧭 Momentum Rotation Map (RRG)</div>
-            <div class="report-purpose">Relative Rotation Graph view — maps each holding into one of four rotation quadrants from RS and its 1-month trend</div>
-            
-            <h4>📋 Quadrants</h4>
-            <div class="benefits-list">
-                <ul>
-                    <li><strong>🟢 Leading (RS &gt; 0, rising/flat):</strong> strongest names — hold / add on pullbacks</li>
-                    <li><strong>🟡 Weakening (RS &gt; 0, falling):</strong> leaders losing steam — tighten stops / trim</li>
-                    <li><strong>🔵 Improving (RS &lt; 0, rising):</strong> early turnarounds — watchlist for entries</li>
-                    <li><strong>🔴 Lagging (RS &lt; 0, falling):</strong> weakest names — avoid / exit</li>
-                </ul>
-            </div>
-            <h4>📊 How to Use</h4>
-            <p>Classic flow is Leading → Weakening → Lagging → Improving → Leading. Watch holdings drifting between quadrants to spot rotation before it shows up in price alone. Backed by the <code>RS_Quadrant</code> column in the comprehensive dataset.</p>
-        </div>
-        
+
         <div class="report-card" style="border-left-color:#00bcd4">
             <div class="report-title">🔄 Relative Rotation Graph (Weekly RRG vs NIFTY 500)</div>
             <div class="report-purpose">True JdK-style RRG of every holding vs NIFTY 500 (^CRSLDX) on weekly closes, with selectable 3-week / 6-week tails</div>
@@ -734,9 +746,9 @@ class ReportDocumentationGenerator:
                     </tr>
                     <tr>
                         <td><strong>Standard_Deviation</strong></td>
-                        <td>Daily volatility percentage</td>
+                        <td>Annualized volatility percentage</td>
                         <td>2.50%</td>
-                        <td>>3% high volatility, <1% low volatility</td>
+                        <td>>55% high volatility, <25% low volatility</td>
                     </tr>
                     <tr>
                         <td><strong>Sharpe_Ratio</strong></td>
@@ -841,14 +853,13 @@ class ReportDocumentationGenerator:
             <p>Not all columns appear in every report - only columns with data for the filtered stocks are displayed. Volume columns (Relative_Volume, Week_Avg_Volume, Month_Avg_Volume, Volume_Threshold_2x, Week_Threshold_Ratio) and DMA200_Extension_Pct provide critical insights for volume-based and trend extension analysis. The Week_Threshold_Ratio uses a 2x monthly average threshold to detect gradual volume buildup during the current week.</p>
         </div>
         
-        <h3>📊 Technical Analysis Filters</h3>
+        <h3>📊 40 Focused Technical Filters</h3>
+        <p>The index reads <code>filter_manifest_YYYYMMDD.json</code> and groups screens by Trend &amp; MAs, Minervini Stage, Relative Strength, Swing Structure, 52-Week Range, Volume, Risk, and P&amp;L/Allocation. Colour = bullish, bearish or neutral. Redundant 52w threshold variants and RSI-50/neutral screens were removed.</p>
         
         <div class="report-card">
             <div class="report-title">RSI-Based Filters</div>
             <h4>Available Filters:</h4>
             <ul>
-                <li><strong>RSI Below 50:</strong> Stocks with momentum below neutral</li>
-                <li><strong>RSI Above 50:</strong> Stocks with positive momentum</li>
                 <li><strong>Oversold (RSI < 30):</strong> Potentially undervalued stocks</li>
                 <li><strong>Overbought (RSI > 70):</strong> Potentially overvalued stocks</li>
             </ul>
@@ -871,8 +882,6 @@ class ReportDocumentationGenerator:
             <div class="report-title">52-Week High/Low Analysis</div>
             <h4>Available Filters:</h4>
             <ul>
-                <li><strong>52wHCh% > -10%/-20%/-30%:</strong> Stocks near 52-week highs</li>
-                <li><strong>52wLCh% < 10%/20%/30%:</strong> Stocks near 52-week lows</li>
                 <li><strong>Near 52-Week High (within 5%/10%):</strong> Momentum leaders</li>
                 <li><strong>Near 52-Week Low (within 5%/10%):</strong> Potential value plays</li>
             </ul>
@@ -983,8 +992,8 @@ class ReportDocumentationGenerator:
                 <strong>Stage Classification Logic:</strong>
                 <div class="formula">
                     Stage 2 (Advancing): SMA50 > SMA150 > SMA200 AND Price > SMA50 AND SMA200 slope > 0
-                    Stage 4 (Declining): SMA50 < SMA150 < SMA200 AND Price < SMA50
-                    Stage 3 (Topping): Price < SMA50 AND NOT Stage 4
+                    Stage 4 (Declining): Price < SMA200, SMA200 slope < -0.5%/month, Price < SMA50
+                    Stage 3 (Topping): prior advance, SMA200 not falling, and Price < SMA50 or SMA200 flat
                     Stage 1 (Basing): Everything else (consolidation)
                 </div>
             </div>

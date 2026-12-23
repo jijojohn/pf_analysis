@@ -57,10 +57,11 @@ class ActionCenter:
     """Merge alerts, rebalance actions, trend and rotation into one prioritized view."""
 
     def __init__(self, comprehensive_dataset: pd.DataFrame, historical_data: Optional[pd.DataFrame] = None,
-                 benchmark_data: Optional[pd.DataFrame] = None):
+                 benchmark_data: Optional[pd.DataFrame] = None, risk_metrics: Optional[Dict] = None):
         self.dataset = comprehensive_dataset  # read-only reference
         self.history = historical_data
         self.benchmark = benchmark_data
+        self.risk_metrics = risk_metrics or {}
         self.config = get_config()
         self.reports_dir = self.config.get_setting("system_settings.reports_directory", "reports")
         self.ts = date.today().strftime('%Y%m%d')
@@ -79,6 +80,7 @@ class ActionCenter:
             sym = r['Symbol']
             al = alerts.get(sym, {'severity': None, 'types': [], 'details': []})
             ac = actions.get(sym, {'action': 'HOLD', 'priority': '', 'reason': '', 'target': None})
+            risk = self.risk_metrics.get(base_symbol(sym), {})
             weight = _num(r.get('Weight_%'), _num(r.get('Percentage_Allocation')))
             stage = int(_num(r.get('Stage'), 0))
             types = set(al['types'])
@@ -101,8 +103,10 @@ class ActionCenter:
                 'rrg': str(r.get('RRG_Quadrant', '') or '—'), 'heading': str(r.get('RRG_Heading_Label', '') or ''),
                 'signal': str(r.get('Signal', '') or '—'), 'score': _num(r.get('Composite_Score'), 50),
                 'cmp': _num(r.get('CMP')), 'stop': _num(r.get('Stop_Level')), 'rts': r.get('Risk_To_Stop_%'),
-                'pivot_dist': r.get('Dist_To_Pivot_%'), 'pl_pct': _num(r.get('Profit_Loss_Pct')),
+                'pivot_dist': r.get('Dist_To_Pivot_%'), 'pl_pct': r.get('Profit_Loss_Pct'),
                 'industry': str(r.get('Industry', '') or '—'), 'swing': str(r.get('Swing_Trend', '') or '—'),
+                'beta': _num(risk.get('beta')), 'risk_contrib_pct': _num(risk.get('risk_contrib_pct')),
+                'top_risk': bool(risk.get('is_top_risk')),
                 'buckets': buckets, 'urgency': round(urgency, 2),
             })
         rows.sort(key=lambda x: (-x['urgency'], -x['weight']))
@@ -176,14 +180,21 @@ class ActionCenter:
                          f"<span style='color:#8b949e'>{html_escape(r['heading'])}</span>", 'html': True},
                 f"₹{r['cmp']:,.1f}", f"₹{r['stop']:,.0f}" if r['stop'] else '—',
                 {'text': rts_txt, 'class': 'negative' if rts_txt.startswith('-') else ''},
-                pd_txt, html_escape(r['signal']), f"{r['score']:.0f}",
-                {'text': f"{r['pl_pct']:+.1f}%", 'class': 'positive' if r['pl_pct'] > 0 else 'negative'},
+                pd_txt, f"{r['beta']:.2f}" if r['beta'] else '—',
+                {'text': f"{r['risk_contrib_pct']:.1f}%", 'class': 'negative' if r['top_risk'] else ''},
+                html_escape(r['signal']), f"{r['score']:.0f}",
+                {'text': ('—' if r['pl_pct'] is None or pd.isna(r['pl_pct'])
+                         else f"{float(r['pl_pct']):+.1f}%"),
+                 'class': ('' if r['pl_pct'] is None or pd.isna(r['pl_pct'])
+                           else 'positive' if float(r['pl_pct']) > 0 else 'negative')},
                 html_escape(r['industry']),
                 {'text': self._links(r), 'html': True},
                 {'text': html_escape(why), 'class': 'why'},
             ])
             tags = [r['action'].lower(), f"stage{r['stage']}", _slug(r['rrg']),
                     f"sev-{(sev or 'none').lower()}", (r['priority'] or 'p0').lower()] + [_slug(t) for t in r['types']]
+            if r['top_risk']:
+                tags.append('top-risk')
             tags += [f"b-{b}" for b in r['buckets']]
             attrs.append({'data-tags': ' '.join(tags), 'data-sym': r['base']})
         bar = ''
@@ -198,10 +209,12 @@ class ActionCenter:
                            for k in (1, 2, 3, 4) if cnt(lambda r, k=k: r['stage'] == k)]),
                 ('RRG', [(_slug(q), q, cnt(lambda r, q=q: r['rrg'] == q), QUAD_COLOR[q])
                          for q in QUAD_COLOR if cnt(lambda r, q=q: r['rrg'] == q)]),
+                ('Risk', [('top-risk', 'Top contributor', cnt(lambda r: r['top_risk']), '#f0883e')]
+                 if cnt(lambda r: r['top_risk']) else []),
             ]
             bar = render_filter_bar(tid, [g for g in groups if g[1]])
         cols = ['Symbol', 'Action', 'Alerts', 'Weight', 'Stage', 'RRG', 'CMP', 'Stop', 'Risk→Stop', 'To pivot',
-                'Signal', 'Score', 'P&L', 'Industry', 'Drill', 'Why']
+                'Beta', 'Risk contrib', 'Signal', 'Score', 'P&L', 'Industry', 'Drill', 'Why']
         return bar + render_table(cols, body, table_id=tid, row_attrs=attrs, sort_hint=False)
 
     def _build_html(self, rows: List[Dict], s: Dict) -> str:

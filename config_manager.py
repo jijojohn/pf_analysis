@@ -234,3 +234,16 @@ config_manager = ConfigManager()
 def get_config() -> ConfigManager:
     """Get the global configuration manager instance"""
     return config_manager
+
+
+def get_portfolio_file(default: str = "dpsr_report.xls.xlsx") -> str:
+    """Resolve portfolio path from an explicit run override, then config.
+
+    ``run.sh --portfolio FILE`` sets ``PORTFOLIO_FILE_OVERRIDE`` for all child
+    processes, so the freshness check, updater and report generator always use
+    the same workbook without mutating config.json.
+    """
+    return os.environ.get(
+        "PORTFOLIO_FILE_OVERRIDE",
+        get_config().get_setting("system_settings.portfolio_file", default),
+    )

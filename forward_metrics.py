@@ -212,4 +212,14 @@ def enrich_dataset(dataset: pd.DataFrame, historical_data: pd.DataFrame,
         out['Industry'] = [imap.get(_base(s), 'Unclassified') for s in out['Symbol']]
     elif 'Industry' not in out.columns:
         out['Industry'] = 'Unclassified'
+    if portfolio_data is not None and not portfolio_data.empty and 'Cost_Basis_Available' in portfolio_data.columns:
+        cmap = {
+            _base(s): bool(v)
+            for s, v in zip(portfolio_data['Symbol'], portfolio_data['Cost_Basis_Available'])
+        }
+        def _has_cost(i):
+            v = out.loc[i, 'Buy_Price'] if 'Buy_Price' in out.columns else np.nan
+            return bool(pd.notna(v) and v > 0)
+        out['Cost_Basis_Available'] = [cmap.get(_base(s), _has_cost(i))
+                                       for i, s in zip(out.index, out['Symbol'])]
     return out

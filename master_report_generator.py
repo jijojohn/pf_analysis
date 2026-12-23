@@ -173,7 +173,7 @@ class MasterReportGenerator:
         ("performance_bar_chart", "trend", "📊", "Period Returns", "1W / 1M / 3M / 6M / 1Y returns, absolute and vs benchmark"),
         ("portfolio_health", "risk", "🏥", "Portfolio Health", "Capital by stage / RRG / traffic light, below-stop capital, concentration"),
         ("portfolio_drag_analysis", "risk", "🧲", "Drag & Risk Contribution", "Leave-one-out drag, drawdowns, marginal risk contribution"),
-        ("portfolio_optimization", "risk", "🧮", "Optimization & Stress", "Correlation, beta, stress tests, optimal weights"),
+        ("portfolio_optimization_report", "risk", "🧮", "Optimization & Stress", "Correlation, beta, stress tests, optimal weights"),
         ("portfolio_report", "perf", "📋", "Portfolio Report", "Full holdings table with charts, signals and stages"),
         ("performance_trend", "perf", "📈", "Performance Trend", "Run-to-run evolution of P&L, score, Stage-4 capital"),
         ("signal_backtest", "perf", "🧪", "Signal Backtest", "Forward-return hit rate / expectancy of entry setups"),
@@ -211,7 +211,9 @@ class MasterReportGenerator:
         if 'Composite_Score' in df.columns:
             out['score'] = float((pd.to_numeric(df['Composite_Score'], errors='coerce').fillna(50) * w).sum() / tw)
         if 'Profit/Loss' in df.columns:
-            out['pl'] = float(pd.to_numeric(df['Profit/Loss'], errors='coerce').sum())
+            pl = pd.to_numeric(df['Profit/Loss'], errors='coerce')
+            out['pl'] = float(pl.sum(skipna=True))
+            out['pl_missing'] = int(pl.isna().sum())
         if 'Market_Value' in df.columns:
             out['mv'] = float(pd.to_numeric(df['Market_Value'], errors='coerce').sum())
         if 'Signal' in df.columns:
@@ -259,7 +261,9 @@ class MasterReportGenerator:
             pl = pulse.get('pl')
             pulse_html = render_kpis([
                 ('Holdings', pulse['n'], f"{cur}{pulse['mv']/1e5:,.1f} L market value" if pulse.get('mv') else '', '#58a6ff'),
-                ('Unrealized P&L', f"{cur}{pl/1e5:,.1f} L" if pl is not None else '—', 'sum over holdings', '#3fb950' if (pl or 0) >= 0 else '#f85149'),
+                ('Unrealized P&L', f"{cur}{pl/1e5:,.1f} L" if pl is not None else '—',
+                 f"known holdings only • {pulse.get('pl_missing', 0)} N/A cost basis",
+                 '#3fb950' if (pl or 0) >= 0 else '#f85149'),
                 ('Health score', f"{pulse.get('score', 0):.0f}", 'capital-weighted composite', '#a371f7'),
                 ('Capital Stage 2 / 4', f"{sw.get(2, 0):.0f}% / {sw.get(4, 0):.0f}%", 'uptrend vs downtrend', '#d29922'),
                 ('Signals', f"{sig.get('Strong Buy', 0) + sig.get('Buy', 0)} / {sig.get('Sell', 0) + sig.get('Strong Sell', 0)}", 'buy / sell', '#8b949e'),

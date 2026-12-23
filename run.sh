@@ -12,6 +12,8 @@
 #   ./run.sh --full           Same as above (explicit)
 #   ./run.sh --reports-only   Skip data fetch, regenerate reports with cached data
 #   ./run.sh --update-only    Only fetch/update data, skip report generation
+#   ./run.sh --refresh-sectors Refresh missing sector/industry metadata (Yahoo, no yfinance)
+#   ./run.sh --portfolio FILE  Override config's portfolio_file for this run
 #   ./run.sh --serve [PORT]   Start local web server to view reports (default: 8080)
 #   ./run.sh --clean          Delete all reports and regenerate from scratch
 #   ./run.sh --help           Show this help message
@@ -72,6 +74,8 @@ show_help() {
     echo "  (none), --full      Full pipeline: verify data → fetch updates → generate reports"
     echo "  --reports-only      Skip data fetch, regenerate reports using cached data"
     echo "  --update-only       Only fetch/update portfolio & benchmark data"
+    echo "  --refresh-sectors   Refresh missing sector metadata, then cache it locally"
+    echo "  --portfolio FILE    Override config's portfolio_file for this run"
     echo "  --serve [PORT]      Start a local HTTP server to browse reports (default port: 8080)"
     echo "  --clean             Delete all reports and run the full pipeline from scratch"
     echo "  --help, -h          Show this help message"
@@ -96,6 +100,7 @@ show_help() {
 # =============================================================================
 MODE="full"
 SERVE_PORT=8080
+PORTFOLIO_OVERRIDE=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -110,6 +115,18 @@ while [[ $# -gt 0 ]]; do
         --update-only)
             MODE="update-only"
             shift
+            ;;
+        --refresh-sectors)
+            MODE="refresh-sectors"
+            shift
+            ;;
+        --portfolio)
+            if [[ $# -lt 2 ]]; then
+                print_error "--portfolio requires a file path"
+                exit 1
+            fi
+            PORTFOLIO_OVERRIDE="$2"
+            shift 2
             ;;
         --serve)
             MODE="serve"
@@ -134,6 +151,10 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ -n "$PORTFOLIO_OVERRIDE" ]]; then
+    export PORTFOLIO_FILE_OVERRIDE="$PORTFOLIO_OVERRIDE"
+fi
 
 # Start time
 start_time=$(date +%s)
@@ -178,7 +199,11 @@ setup_venv() {
 # =============================================================================
 check_portfolio_file() {
     # Read portfolio filename from config.json (config-driven, not hardcoded)
-    PORTFOLIO_FILE=$($PYTHON -c "import json; print(json.load(open('config.json'))['system_settings']['portfolio_file'])" 2>/dev/null)
+    if [[ -n "${PORTFOLIO_FILE_OVERRIDE:-}" ]]; then
+        PORTFOLIO_FILE="$PORTFOLIO_FILE_OVERRIDE"
+    else
+        PORTFOLIO_FILE=$($PYTHON -c "import json; print(json.load(open('config.json'))['system_settings']['portfolio_file'])" 2>/dev/null)
+    fi
     if [ -z "$PORTFOLIO_FILE" ]; then
         PORTFOLIO_FILE="dpsr_report.xls.xlsx"
     fi
@@ -374,6 +399,13 @@ case "$MODE" in
         run_data_update
         echo ""
         print_success "Data update complete. Run './run.sh --reports-only' to generate reports."
+        ;;
+    refresh-sectors)
+        print_info "Refreshing missing sector metadata (online Yahoo quote metadata; no yfinance)"
+        echo ""
+        check_portfolio_file
+        $PYTHON update_portfolio_data.py --refresh-sectors
+        print_success "Sector metadata refreshed in sector_catalog.json"
         ;;
     clean)
         print_info "Clean run: deleting old reports and regenerating from scratch"

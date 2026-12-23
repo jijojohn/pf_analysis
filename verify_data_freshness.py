@@ -203,29 +203,17 @@ def verify_data_freshness(cache_dir='price_cache'):
 def verify_portfolio_symbols(portfolio_file=None, cache_dir='price_cache'):
     """Verify data freshness for symbols in portfolio file"""
     if portfolio_file is None:
-        from config_manager import get_config
-        portfolio_file = get_config().get_setting('system_settings.portfolio_file', 'dpsr_report.xls.xlsx')
+        from config_manager import get_portfolio_file
+        portfolio_file = get_portfolio_file()
     
     if not os.path.exists(portfolio_file):
         print(f"❌ Portfolio file '{portfolio_file}' not found!")
         return
     
     try:
-        # Load portfolio
-        df = pd.read_excel(portfolio_file)
-        
-        # Try to find symbol column
-        symbol_col = None
-        for col in ['Symbol', 'ScripCode', 'Scrip Code', 'symbol', 'scrip_code']:
-            if col in df.columns:
-                symbol_col = col
-                break
-        
-        if symbol_col is None:
-            print("❌ Could not find symbol column in portfolio file")
-            return
-        
-        symbols = df[symbol_col].dropna().tolist()
+        from portfolio_importer import read_portfolio_excel
+        df, _ = read_portfolio_excel(portfolio_file)
+        symbols = df['Symbol'].dropna().tolist()
         
         # Use IST timezone
         current_time = datetime.now(IST)
@@ -369,8 +357,8 @@ if __name__ == "__main__":
             # Verify portfolio symbols only and determine if update needed
             portfolio_file = sys.argv[2] if len(sys.argv) > 2 else None
             if portfolio_file is None:
-                from config_manager import get_config
-                portfolio_file = get_config().get_setting('system_settings.portfolio_file', 'dpsr_report.xls.xlsx')
+                from config_manager import get_portfolio_file
+                portfolio_file = get_portfolio_file()
             
             if not os.path.exists(portfolio_file):
                 print(f"❌ Portfolio file '{portfolio_file}' not found!")
@@ -378,18 +366,9 @@ if __name__ == "__main__":
             
             # Check portfolio data freshness
             try:
-                df = pd.read_excel(portfolio_file)
-                symbol_col = None
-                for col in ['Symbol', 'ScripCode', 'Scrip Code', 'symbol', 'scrip_code']:
-                    if col in df.columns:
-                        symbol_col = col
-                        break
-                
-                if symbol_col is None:
-                    print("❌ Could not find symbol column in portfolio file")
-                    sys.exit(1)
-                
-                symbols = df[symbol_col].dropna().tolist()
+                from portfolio_importer import read_portfolio_excel
+                df, _ = read_portfolio_excel(portfolio_file)
+                symbols = df['Symbol'].dropna().tolist()
                 current_time = datetime.now(IST)
                 cache_dir = 'price_cache'
                 
@@ -522,7 +501,8 @@ if __name__ == "__main__":
         
         # Also check portfolio symbols
         from config_manager import get_config
-        _pf = get_config().get_setting('system_settings.portfolio_file', 'dpsr_report.xls.xlsx')
+        from config_manager import get_portfolio_file
+        _pf = get_portfolio_file()
         if os.path.exists(_pf):
             verify_portfolio_symbols()
     

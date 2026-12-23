@@ -9,12 +9,13 @@ import numpy as np
 import os
 from typing import Dict, List, Optional
 from data_fetcher import DataManager
-from config_manager import get_config
+from config_manager import get_config, get_portfolio_file
+from portfolio_importer import PortfolioFormatError, read_portfolio_excel
 
 
 def _default_portfolio_file() -> str:
     """Get portfolio filename from config.json."""
-    return get_config().get_setting('system_settings.portfolio_file', 'dpsr_report.xls.xlsx')
+    return get_portfolio_file()
 
 
 class PortfolioManager:
@@ -29,7 +30,7 @@ class PortfolioManager:
         self.stocks_data = pd.DataFrame()
         
     def load_portfolio_from_excel(self, filepath: str = None) -> pd.DataFrame:
-        """Load portfolio data from Excel file - simple and direct approach"""
+        """Load any supported holdings workbook into the canonical portfolio schema."""
         if filepath is None:
             filepath = self.portfolio_file
             
@@ -39,40 +40,19 @@ class PortfolioManager:
                 return pd.DataFrame()
             
             print(f"📊 Loading portfolio from {filepath}...")
-            
-            # Try reading Excel file with different approaches
-            df = None
-            
-            # Method 1: Try reading default sheet first
-            try:
-                df = pd.read_excel(filepath, engine='openpyxl')
-                print(f"✅ Read using default sheet")
-            except Exception as e1:
-                print(f"❌ Default sheet failed: {e1}")
-                
-                # Method 2: Try reading with specific sheet name
-                try:
-                    df = pd.read_excel(filepath, engine='openpyxl', sheet_name='dpsr_report')
-                    print(f"✅ Read using 'dpsr_report' sheet")
-                except Exception as e2:
-                    print(f"❌ 'dpsr_report' sheet failed: {e2}")
-                    
-                    # Method 3: Try reading with sheet index 0
-                    try:
-                        df = pd.read_excel(filepath, engine='openpyxl', sheet_name=0)
-                        print(f"✅ Read using sheet index 0")
-                    except Exception as e3:
-                        print(f"❌ Sheet index 0 failed: {e3}")
-                        raise Exception(f"All reading methods failed. Last error: {e3}")
-            
-            if df is None or df.empty:
-                print("❌ Portfolio file is empty or unreadable")
-                return pd.DataFrame()
-                
-            print(f"✅ Raw data loaded: {len(df)} rows, {len(df.columns)} columns")
-            
-            # Clean and process the data
-            df = self._clean_portfolio_data(df)
+            df, import_meta = read_portfolio_excel(filepath)
+            print(f"✅ Detected sheet '{import_meta['sheet']}', header row "
+                  f"{import_meta['header_row_excel']}; source columns: "
+                  f"{', '.join(import_meta['source_columns'].values())}")
+            if import_meta['duplicates_aggregated']:
+                print(f"♻️  Aggregated {import_meta['duplicates_aggregated']} duplicate rows")
+            missing_cost = len(df) - import_meta['cost_basis_rows']
+            if missing_cost:
+                print(f"⚠️  {missing_cost} holding(s) have no positive cost basis; "
+                      "P&L will be unavailable, not fabricated.")
+
+            from sector_resolver import SectorResolver
+            df = SectorResolver().enrich(df, allow_online=False)
             
             if not df.empty:
                 self.portfolio_data = df
@@ -82,9 +62,10 @@ class PortfolioManager:
                 print("❌ No valid data after cleaning")
                 return pd.DataFrame()
                 
-        except Exception as e:
+        except (PortfolioFormatError, OSError, ValueError) as e:
             print(f"❌ Error loading portfolio: {e}")
-            print(f"💡 Please ensure {self.portfolio_file} is a valid Excel file")
+            print("💡 Required: a Symbol/ScripCode column and a quantity column "
+                  "(DP Bal, Quantity, Qty or Net Bal).")
             return pd.DataFrame()
     
     def _clean_portfolio_data(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -312,10 +293,15 @@ class PortfolioManager:
     def get_portfolio_value(self) -> Dict:
         """Calculate current portfolio value using latest prices"""
         if self.portfolio_data.empty:
-            return {'total_value': 0, 'total_cost': 0, 'total_pnl': 0, 'total_pnl_pct': 0}
+            return {'total_value': 0, 'total_cost': 0, 'total_pnl': 0, 'total_pnl_pct': 0,
+                    'known_cost_current_value': 0, 'unknown_cost_count': 0,
+                    'unknown_cost_market_value': 0}
         
         total_current_value = 0
+        known_cost_current_value = 0
         total_cost = 0
+        unknown_cost_count = 0
+        unknown_cost_market_value = 0
         
         for symbol in self.get_stock_symbols():
             stock_data = self.get_stock_data(symbol)
@@ -327,18 +313,25 @@ class PortfolioManager:
                 
                 current_value = shares * current_price
                 cost_value = shares * cost_price
-                
                 total_current_value += current_value
-                total_cost += cost_value
+                if cost_price > 0:
+                    known_cost_current_value += current_value
+                    total_cost += cost_value
+                else:
+                    unknown_cost_count += 1
+                    unknown_cost_market_value += current_value
         
-        total_pnl = total_current_value - total_cost
+        total_pnl = known_cost_current_value - total_cost
         total_pnl_pct = (total_pnl / total_cost) * 100 if total_cost > 0 else 0
         
         return {
             'total_value': total_current_value,
             'total_cost': total_cost,
             'total_pnl': total_pnl,
-            'total_pnl_pct': total_pnl_pct
+            'total_pnl_pct': total_pnl_pct,
+            'known_cost_current_value': known_cost_current_value,
+            'unknown_cost_count': unknown_cost_count,
+            'unknown_cost_market_value': unknown_cost_market_value,
         }
     
     def export_portfolio_data(self, filename: str = None):

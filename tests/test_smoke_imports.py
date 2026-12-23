@@ -8,6 +8,8 @@ MODULES = [
     "data_utils",
     "report_style",
     "config_manager",
+    "portfolio_importer",
+    "sector_resolver",
     "data_fetcher",
     "technical_indicators",
     "alert_engine",

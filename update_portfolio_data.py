@@ -9,14 +9,16 @@ import pandas as pd
 import os
 import glob
 from data_fetcher import get_stock_data_smart, _base_symbol
-from config_manager import get_config
+from config_manager import get_config, get_portfolio_file
+from portfolio_importer import read_portfolio_excel
+from sector_resolver import SectorResolver
 
 
 def _default_portfolio_file() -> str:
-    return get_config().get_setting('system_settings.portfolio_file', 'dpsr_report.xls.xlsx')
+    return get_portfolio_file()
 
 
-def update_portfolio_data(portfolio_file=None, force_update=False):
+def update_portfolio_data(portfolio_file=None, force_update=False, refresh_sectors=False):
     """Update data for all symbols in the portfolio
     
     Args:
@@ -32,21 +34,13 @@ def update_portfolio_data(portfolio_file=None, force_update=False):
         return False
     
     try:
-        # Load portfolio
-        df = pd.read_excel(portfolio_file)
-        
-        # Find symbol column
-        symbol_col = None
-        for col in ['Symbol', 'ScripCode', 'Scrip Code', 'symbol', 'scrip_code']:
-            if col in df.columns:
-                symbol_col = col
-                break
-        
-        if symbol_col is None:
-            print("❌ Could not find symbol column in portfolio file")
-            return False
-        
-        symbols = df[symbol_col].dropna().tolist()
+        df, meta = read_portfolio_excel(portfolio_file)
+        symbols = df['Symbol'].dropna().tolist()
+        df = SectorResolver().enrich(
+            df, allow_online=True if refresh_sectors else None
+        )
+        print(f"📋 Workbook schema: sheet {meta['sheet']}, header row "
+              f"{meta['header_row_excel']}, {len(df)} holdings")
         
         print("="*80)
         print("🔄 PORTFOLIO DATA UPDATE")
@@ -61,9 +55,7 @@ def update_portfolio_data(portfolio_file=None, force_update=False):
         failed_symbols = []
         
         for i, symbol in enumerate(symbols, 1):
-            # Add .NS if not present
-            if not symbol.endswith('.NS') and not symbol.endswith('.BO'):
-                symbol = f"{symbol}.NS"
+            symbol = str(symbol).strip().upper()
             
             print(f"[{i}/{len(symbols)}] Updating {symbol}...")
             
@@ -143,6 +135,24 @@ def update_benchmark_data_only(force_update=False):
         return False
 
 
+def refresh_sector_data(portfolio_file=None):
+    """Refresh only missing sector metadata; no OHLCV fetch and no yfinance."""
+    if portfolio_file is None:
+        portfolio_file = _default_portfolio_file()
+    if not os.path.exists(portfolio_file):
+        print(f"❌ Portfolio file '{portfolio_file}' not found!")
+        return False
+    try:
+        df, meta = read_portfolio_excel(portfolio_file)
+        df = SectorResolver().enrich(df, allow_online=True)
+        print(f"✅ Sector metadata refreshed for {len(df)} holdings "
+              f"(sheet {meta['sheet']}, header row {meta['header_row_excel']})")
+        return True
+    except Exception as exc:
+        print(f"❌ Sector metadata refresh failed: {exc}")
+        return False
+
+
 def update_non_portfolio_data(portfolio_file=None, force_update=False):
     """Update all cached symbols EXCEPT those in the portfolio
     
@@ -161,20 +171,13 @@ def update_non_portfolio_data(portfolio_file=None, force_update=False):
         # Get portfolio symbols to exclude
         portfolio_symbols = set()
         if os.path.exists(portfolio_file):
-            df = pd.read_excel(portfolio_file)
-            symbol_col = None
-            for col in ['Symbol', 'ScripCode', 'Scrip Code', 'symbol', 'scrip_code']:
-                if col in df.columns:
-                    symbol_col = col
-                    break
-            
-            if symbol_col:
-                for sym in df[symbol_col].dropna().tolist():
-                    # Add both with and without .NS/.BO suffix
-                    base_sym = sym.split('.')[0]
-                    portfolio_symbols.add(f"{base_sym}.NS")
-                    portfolio_symbols.add(f"{base_sym}.BO")
-                    portfolio_symbols.add(base_sym)
+            df, _ = read_portfolio_excel(portfolio_file)
+            for sym in df['Symbol'].dropna().tolist():
+                # Add both with and without .NS/.BO suffix
+                base_sym = _base_symbol(sym)
+                portfolio_symbols.add(f"{base_sym}.NS")
+                portfolio_symbols.add(f"{base_sym}.BO")
+                portfolio_symbols.add(base_sym)
         
         # Get all cached symbols
         cache_files = glob.glob('price_cache/*_data.pkl')
@@ -253,6 +256,7 @@ if __name__ == "__main__":
     print("\n")
     
     force_update = False  # Changed default to False for incremental updates
+    refresh_sectors = False
     portfolio_file = _default_portfolio_file()
     update_non_portfolio = False
     update_benchmarks_only = False
@@ -273,11 +277,15 @@ if __name__ == "__main__":
             if len(sys.argv) > 2 and sys.argv[2] == "--force":
                 force_update = True
                 print("ℹ️  With force mode enabled")
+        elif sys.argv[1] == "--refresh-sectors":
+            refresh_sectors = True
+            print("ℹ️  Refreshing missing sector metadata through Yahoo quote metadata (no yfinance)")
         elif sys.argv[1] == "--help" or sys.argv[1] == "-h":
             print("Usage:")
             print("  python3 update_portfolio_data.py                    # Incremental update (delta data only)")
             print("  python3 update_portfolio_data.py --force            # Force full 6-year data refresh")
             print("  python3 update_portfolio_data.py --benchmarks       # Update only benchmark indices")
+            print("  python3 update_portfolio_data.py --refresh-sectors # Also refresh missing sector metadata")
             print("  python3 update_portfolio_data.py -b --force         # Benchmarks with full refresh")
             print("  python3 update_portfolio_data.py --non-portfolio    # Update all cached symbols EXCEPT portfolio")
             print("  python3 update_portfolio_data.py -n --force         # Non-portfolio with full refresh")
@@ -292,32 +300,40 @@ if __name__ == "__main__":
         else:
             portfolio_file = sys.argv[1]
     
-    if update_benchmarks_only:
+    if refresh_sectors:
+        success = refresh_sector_data(portfolio_file)
+    elif update_benchmarks_only:
         success = update_benchmark_data_only(force_update)
     elif update_non_portfolio:
         success = update_non_portfolio_data(portfolio_file, force_update)
     else:
-        success = update_portfolio_data(portfolio_file, force_update)
+        success = update_portfolio_data(portfolio_file, force_update, refresh_sectors)
     
     print("\n")
     
     if success:
-        if update_benchmarks_only:
+        if refresh_sectors:
+            print("✅ Sector metadata update completed successfully!")
+        elif update_benchmarks_only:
             print("✅ Benchmark data update completed successfully!")
         elif update_non_portfolio:
             print("✅ Non-portfolio data update completed successfully!")
         else:
             print("✅ Portfolio data update completed successfully!")
         
-        if force_update:
+        if refresh_sectors:
+            print("💡 No OHLCV data was fetched")
+        elif force_update:
             print("💡 Full 6-year data refresh completed")
         else:
             print("💡 Incremental delta update completed (5 days backward to today)")
         
-        if not update_benchmarks_only:
+        if not update_benchmarks_only and not refresh_sectors:
             print("💡 Run 'python3 verify_data_freshness.py -p' to verify the updates")
     else:
-        if update_benchmarks_only:
+        if refresh_sectors:
+            print("⚠️  Sector metadata refresh failed")
+        elif update_benchmarks_only:
             print("⚠️  Benchmark data update completed with some errors")
         elif update_non_portfolio:
             print("⚠️  Non-portfolio data update completed with some errors")

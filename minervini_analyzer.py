@@ -53,7 +53,10 @@ class MinerviniAnalyzer:
 
     def __init__(self, config: dict = None):
         """Initialize with optional config overrides."""
-        self.config = config or {}
+        if config is None:
+            from config_manager import get_config
+            config = get_config().get_setting('minervini_settings', {}) or {}
+        self.config = config
         # Configurable thresholds
         self.min_above_52w_low = self.config.get('min_above_52w_low', 30)   # Criterion 6: ≥30% above 52w low (Minervini)
         self.max_below_52w_high = self.config.get('max_below_52w_high', 25)  # Criterion 7: within 25% of 52w high

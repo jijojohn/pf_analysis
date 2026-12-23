@@ -137,7 +137,7 @@ class PortfolioHealthDashboard:
                 'symbol': row.get('Symbol', '?'), 'light': traffic_light(row), 'weight': float(wt),
                 'score': _num(row.get('Composite_Score'), 50), 'signal': row.get('Signal', '—') or '—',
                 'stage': int(_num(row.get('Stage'), 0)), 'rrg': row.get('RRG_Quadrant', '—') or '—',
-                'rts': row.get('Risk_To_Stop_%'), 'pl_pct': _num(row.get('Profit_Loss_Pct')),
+                'rts': row.get('Risk_To_Stop_%'), 'pl_pct': row.get('Profit_Loss_Pct'),
                 'chg': str(row.get('Stage_Change', '') or ''), 'industry': row.get('Industry', '') or '',
                 'verdict': row.get('Signal_Verdict', '') or '',
             })
@@ -218,7 +218,10 @@ class PortfolioHealthDashboard:
                 {'text': f"<span style='color:{QUAD_COLOR.get(t['rrg'], '#8b949e')}'>{html_escape(t['rrg'])}</span>", 'html': True},
                 {'text': rts_txt, 'class': 'negative' if rts_txt.startswith('-') else ''},
                 f"{t['score']:.0f}", html_escape(t['signal']),
-                {'text': f"{t['pl_pct']:+.1f}%", 'class': 'positive' if t['pl_pct'] > 0 else 'negative'},
+                {'text': ('—' if t['pl_pct'] is None or pd.isna(t['pl_pct'])
+                         else f"{float(t['pl_pct']):+.1f}%"),
+                 'class': ('' if t['pl_pct'] is None or pd.isna(t['pl_pct'])
+                           else 'positive' if float(t['pl_pct']) > 0 else 'negative')},
                 html_escape(t['industry']),
             ])
             attrs.append({'data-tags': f"{t['light']} stage{t['stage']} {str(t['rrg']).lower()}",
